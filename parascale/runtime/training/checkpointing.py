@@ -12,7 +12,7 @@ from typing import Any, Dict, Optional
 from parascale.checkpoint.io import atomic_binary_writer
 
 from .coordination import coordinated_call
-from .random_state import capture_rng_state, restore_rng_state
+from .random_state import capture_rng_state, restore_rng_state, validate_rng_state
 
 
 class CheckpointController:
@@ -205,6 +205,10 @@ class CheckpointController:
 
         def validate_runtime():
             manifest = checkpoint_manager.read_manifest(step)
+            if manifest.step != step:
+                raise ValueError(
+                    f"Checkpoint step mismatch: requested={step}, manifest={manifest.step}"
+                )
             self._validate_before_resume(checkpoint_manager, manifest)
             objective = dict(getattr(self.engine, "objective_metadata", {}) or {})
             if manifest.metadata.get("objective", {}) != objective:
@@ -740,6 +744,7 @@ class CheckpointController:
             or "torch_cpu" not in state["rng_state"]
         ):
             raise ValueError("Checkpoint runtime_state is missing RNG state")
+        validate_rng_state(state["rng_state"], torch)
         return state
 
     def _rank(self) -> int:

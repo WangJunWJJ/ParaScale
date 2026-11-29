@@ -17,20 +17,40 @@ from parascale.runtime.training.checkpointing import CheckpointController
 from parascale.runtime.training.data_state import DataResumeController
 
 
+class FakeTensor(list):
+    dtype = "uint8"
+    device = SimpleNamespace(type="cpu")
+    ndim = 1
+
+    def numel(self):
+        return len(self)
+
+
 class FakeTorch:
+    uint8 = "uint8"
+    is_tensor = staticmethod(lambda value: isinstance(value, FakeTensor))
+
+    @staticmethod
+    def Generator(*, device):
+        def set_state(state):
+            if not isinstance(state, FakeTensor) or not state:
+                raise ValueError("invalid fake RNG state")
+
+        return SimpleNamespace(set_state=set_state)
+
     def __init__(self):
         self.cpu = [1]
         self.npu_state = [[2]]
         self.cuda = SimpleNamespace(is_available=lambda: False)
         self.npu = SimpleNamespace(
             is_available=lambda: True,
-            get_rng_state_all=lambda: copy.deepcopy(self.npu_state),
+            get_rng_state_all=lambda: [FakeTensor(state) for state in self.npu_state],
             set_rng_state_all=lambda state: setattr(self, "npu_state", state),
         )
         self.payloads = {}
 
     def get_rng_state(self):
-        return self.cpu[:]
+        return FakeTensor(self.cpu)
 
     def set_rng_state(self, state):
         self.cpu = state[:]
