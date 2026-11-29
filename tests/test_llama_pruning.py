@@ -87,6 +87,37 @@ def test_unsupported_mutations_rejected(mutation):
         prune_llama_mlp(source, alignment=8)
 
 
+@pytest.mark.parametrize("location", ["final", "input", "post_attention"])
+def test_pruning_rejects_reload_semantic_mismatch_before_model_copy(location, monkeypatch):
+    from parascale.pruning import llama
+
+    source = model()
+    norm = {
+        "final": source.model.norm,
+        "input": source.model.layers[0].input_layernorm,
+        "post_attention": source.model.layers[0].post_attention_layernorm,
+    }[location]
+    norm.variance_epsilon = 1.0
+    before = {name: value.clone() for name, value in source.state_dict().items()}
+    original_projection = source.model.layers[0].mlp.up_proj
+    copied_models = []
+
+    def checked_copy(value):
+        if isinstance(value, torch.nn.Module):
+            copied_models.append(value)
+        return deepcopy(value)
+
+    monkeypatch.setattr(llama, "deepcopy", checked_copy)
+    with pytest.raises(ValueError, match="semantics.*HF configuration"):
+        llama.prune_llama_mlp(source, alignment=8)
+    assert not copied_models
+    assert source.model.layers[0].mlp.up_proj is original_projection
+    assert source.config.intermediate_size == 64
+    assert norm.variance_epsilon == 1.0
+    for name, value in source.state_dict().items():
+        torch.testing.assert_close(value, before[name], rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("location", ["mlp", "attention"])
 @pytest.mark.parametrize("kind", ["parameter", "post_accumulate", "forward_override", "compiled", "serialization"])
 def test_pruning_rejects_state_not_preserved_by_copy_or_reload(location, kind):

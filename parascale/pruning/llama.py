@@ -14,6 +14,7 @@ from typing import Any
 import torch
 from torch import nn
 
+from parascale.core.model_signature import signature
 from parascale.core.model_transform import validate_artifact
 
 
@@ -82,6 +83,8 @@ def prune_llama_mlp(
     expected_shapes = {name: tuple(p.shape) for name, p in reference.named_parameters(remove_duplicate=False)}
     if actual_modules != expected_modules or actual_shapes != expected_shapes:
         raise ValueError("model architecture differs from its HF configuration; adapters/custom projections are unsupported")
+    if signature(model) != signature(reference):
+        raise ValueError("model inference semantics differ from its HF configuration")
     del reference
     aliases = Counter((p.device, p.untyped_storage().data_ptr())
                       for _, p in model.named_parameters(remove_duplicate=False))

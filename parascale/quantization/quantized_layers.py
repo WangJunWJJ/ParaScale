@@ -50,12 +50,24 @@ class _QuantizedWeight(TensorStateModule):
     def set_quantized_weight(self, weight, scale, zero_point):
         if tuple(weight.shape) != self.weight_shape:
             raise ValueError("quantized weight shape mismatch")
+        if weight.dtype not in (
+            torch.int8, torch.int16, torch.int32, torch.int64, torch.uint8,
+            torch.float16, torch.bfloat16, torch.float32, torch.float64,
+        ):
+            raise ValueError("unsupported quantized weight dtype")
         qmin, qmax = self.quant_config.get_qmin_qmax()
+        # Integer codes need no rounding or float cast; uint8 cannot represent qmin.
+        lower = 0 if weight.dtype == torch.uint8 else qmin
         if (
-            not torch.isfinite(weight).all()
-            or (weight < qmin).any()
+            (weight < lower).any()
             or (weight > qmax).any()
-            or not torch.equal(weight, weight.round())
+            or (
+                weight.is_floating_point()
+                and (
+                    not torch.isfinite(weight).all()
+                    or not torch.equal(weight, weight.round())
+                )
+            )
         ):
             raise ValueError("weight must contain in-range integers")
         if not torch.isfinite(scale).all() or (scale <= 0).any():
