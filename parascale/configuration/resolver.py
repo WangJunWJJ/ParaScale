@@ -99,6 +99,8 @@ def resolve_config(
         "task_type": str(_section(config_data, "task").get("type", "generic")),
     }
     data = dict(_section(config_data, "data"))
+    if "num_workers" in data:
+        data["num_workers"] = _value(fields, "data.dataloader_num_workers")
     training = {
         "batch_size": _value(fields, "training.batch_size"),
         "gradient_accumulation_steps": _value(
@@ -137,6 +139,7 @@ def normalize_execution_config(
     Existing top-level training aliases win over ParaScale settings; optimizer.lr
     wins over learning-rate aliases. Explicit ParaScale fields win over native
     DeepSpeed settings, followed by strategy, CLI and emergency overrides.
+    data.num_workers overrides user ParaScale worker settings, not higher sources.
     """
     data = deepcopy(config_data)
     resolved = resolve_config(
@@ -161,6 +164,8 @@ def normalize_execution_config(
     training["lr"] = config.learning_rate
     if "batch_size" in _section(data, "data"):
         data["data"]["batch_size"] = config.batch_size
+    if "num_workers" in _section(data, "data"):
+        data["data"]["num_workers"] = config.dataloader_num_workers
     data.setdefault("optimizer", {})["lr"] = config.learning_rate
     if config.deepspeed_config:
         data["deepspeed_config"] = deepcopy(config.deepspeed_config)
@@ -341,6 +346,10 @@ def _user_config_patches(config_data: Dict[str, Any]) -> Iterable[ConfigPatch]:
     data = _section(config_data, "data")
     if "batch_size" in data:
         yield ConfigPatch("training.batch_size", data["batch_size"], "user config", 40)
+    if "num_workers" in data:
+        yield ConfigPatch(
+            "data.dataloader_num_workers", data["num_workers"], "user config", 40
+        )
 
 
 def _deepspeed_native_patches(config_data: Dict[str, Any]) -> Iterable[ConfigPatch]:
