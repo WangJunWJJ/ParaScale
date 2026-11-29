@@ -11,6 +11,7 @@ from contextlib import nullcontext
 from typing import Any, Dict, Optional, Tuple
 
 from .base import TrainingBackend, _require_torch
+from .devices import set_current_device
 
 
 class FSDPTrainingBackend(TrainingBackend):
@@ -79,11 +80,9 @@ class FSDPTrainingBackend(TrainingBackend):
                 )
 
         self._apply_activation_checkpointing(self.model)
-        device_id = (
-            torch.device(f"cuda:{self.local_rank}")
-            if torch.cuda.is_available()
-            else None
-        )
+        device = set_current_device(torch, local_rank=self.local_rank)
+        # FSDP places CPU parameters during construction, before the first forward.
+        device_id = device if device.type != "cpu" else None
         self.model = FullyShardedDataParallel(
             self.model,
             sharding_strategy=strategy_map[strategy_name],

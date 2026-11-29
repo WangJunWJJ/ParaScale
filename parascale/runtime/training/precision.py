@@ -7,8 +7,12 @@
 
 from __future__ import annotations
 
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from typing import Any
+
+from parascale.runtime.backends.devices import current_accelerator
+
+_NATIVE_AMP_BACKENDS = {"native", "native_ddp", "ascend_native"}
 
 
 class PrecisionController:
@@ -21,7 +25,7 @@ class PrecisionController:
 
     def setup_scaler(self) -> None:
         precision = str(getattr(self.engine.config, "precision", "fp32"))
-        if precision != "fp16" or self.backend_name() not in {"native", "native_ddp"}:
+        if precision != "fp16" or self.backend_name() not in _NATIVE_AMP_BACKENDS:
             if self._pending_scaler_state is not None:
                 raise ValueError("checkpoint AMP scaler requires native FP16 training")
             self.engine.amp_scaler = None
@@ -32,8 +36,17 @@ class PrecisionController:
         try:
             import torch
 
-            if torch.cuda.is_available():
+            accelerator = current_accelerator(torch)
+            if accelerator == "cuda":
                 self.engine.amp_scaler = torch.cuda.amp.GradScaler()
+            elif accelerator == "npu":
+                try:
+                    scaler = torch.npu.amp.GradScaler()
+                    if not scaler.is_enabled():
+                        raise RuntimeError("GradScaler is disabled")
+                except Exception as exc:
+                    raise RuntimeError("NPU FP16 AMP scaler is unavailable") from exc
+                self.engine.amp_scaler = scaler
             else:
                 self.engine.amp_scaler = None
         except ImportError:
@@ -58,32 +71,47 @@ class PrecisionController:
 
     def autocast_context(self):
         precision = str(getattr(self.engine.config, "precision", "fp32"))
-        if precision not in {"bf16", "fp16"} or self.backend_name() not in {
-            "native",
-            "native_ddp",
-        }:
+        if precision not in {"bf16", "fp16"} or self.backend_name() not in _NATIVE_AMP_BACKENDS:
             return nullcontext()
         try:
             import torch
 
-            if not torch.cuda.is_available():
-                return nullcontext()
-            dtype = torch.bfloat16 if precision == "bf16" else torch.float16
-            return torch.autocast(device_type="cuda", dtype=dtype)
-        except Exception:
+        except ImportError:
             return nullcontext()
+        accelerator = current_accelerator(torch)
+        if accelerator == "cpu":
+            return nullcontext()
+        dtype = torch.bfloat16 if precision == "bf16" else torch.float16
+        if accelerator == "npu":
+            return self._npu_autocast_context(torch, dtype)
+        return torch.autocast(device_type=accelerator, dtype=dtype)
+
+    @staticmethod
+    @contextmanager
+    def _npu_autocast_context(torch: Any, dtype: Any):
+        try:
+            context = torch.autocast(device_type="npu", dtype=dtype)
+        except Exception as exc:
+            raise RuntimeError("NPU autocast is unavailable for the requested dtype") from exc
+        with context:
+            # Some AMP implementations warn and disable unsupported precision.
+            if not torch.is_autocast_enabled("npu"):
+                raise RuntimeError("NPU autocast did not enable the requested precision")
+            yield
 
     def backward(self, loss: Any) -> bool:
         scaler = getattr(self.engine, "amp_scaler", None)
-        if scaler is not None and self.backend_name() in {"native", "native_ddp"}:
+        if scaler is not None and self.backend_name() in _NATIVE_AMP_BACKENDS:
             scaler.scale(loss).backward()
             return True
         return False
 
     def step(self, optimizer: Any = None) -> bool:
         scaler = getattr(self.engine, "amp_scaler", None)
-        if scaler is not None and self.backend_name() in {"native", "native_ddp"}:
+        if scaler is not None and self.backend_name() in _NATIVE_AMP_BACKENDS:
             self.optimizer_updated = False
+            if optimizer is None:
+                optimizer = getattr(self.engine.training_backend, "optimizer", None)
             if optimizer is not None:
                 clip_norm = getattr(self.engine.config, "grad_clip_norm", None)
                 if clip_norm is not None:
