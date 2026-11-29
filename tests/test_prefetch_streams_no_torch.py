@@ -5,6 +5,7 @@
 
 """Stream ordering and allocator ownership without an accelerator dependency."""
 
+import sys
 from contextlib import contextmanager
 from types import SimpleNamespace
 
@@ -129,3 +130,70 @@ def test_aliased_cuda_tensor_is_recorded_once_per_stream():
     next(iterator)
     assert events.count(("record", "input", "copy")) == 1
     assert events.count(("record", "input", "producer0")) == 1
+
+
+def test_device_prefetch_selects_npu_and_protects_output(monkeypatch):
+    from parascale.runtime.training.prefetch import maybe_device_prefetch_iterator
+
+    events = []
+    fake, current = runtime(events)
+    npu = fake.cuda
+    original_current = npu.current_stream
+    npu.current_stream = lambda device: original_current(str(device).replace("npu", "cuda"))
+    npu.is_available = lambda: True
+    npu.device_count = lambda: 2
+    fake.npu = npu
+    fake.cuda = SimpleNamespace(is_available=lambda: False)
+    fake.device = str
+    monkeypatch.setitem(sys.modules, "torch", fake)
+
+    class NpuTensor(Tensor):
+        def __init__(self, name, events, device="cpu"):
+            super().__init__(name, events, device)
+            self.is_npu = device.startswith("npu")
+
+        def to(self, device, non_blocking=False):
+            assert non_blocking
+            return NpuTensor(self.name, self.events, str(device))
+
+        def record_stream(self, stream):
+            assert self.is_npu
+            self.events.append(("record", self.name, stream.name))
+
+    source = iter([{"x": NpuTensor("x", events)}])
+    result = maybe_device_prefetch_iterator(
+        source, config=SimpleNamespace(device_prefetch=True), local_rank=0,
+    )
+    assert result is not source
+    batch = next(result)
+    assert batch["x"].device == "npu:0"
+    assert ("record", "x", "producer0") in events
+    assert "device_prefetch_h2d_ms" in batch["pipeline_profile"]
+    assert "cuda_prefetch_h2d_ms" not in batch["pipeline_profile"]
+    with pytest.raises(StopIteration):
+        next(result)
+
+
+@pytest.mark.parametrize("device", ["cuda:0", "cpu"])
+def test_explicit_unavailable_accelerator_bypasses_prefetch(monkeypatch, device):
+    from parascale.runtime.training.prefetch import maybe_device_prefetch_iterator
+
+    fake = SimpleNamespace(device=str, cuda=SimpleNamespace(is_available=lambda: False))
+    fake.cpu = SimpleNamespace(is_available=lambda: True)
+    monkeypatch.setitem(sys.modules, "torch", fake)
+    source = iter([1])
+    assert maybe_device_prefetch_iterator(
+        source, config=SimpleNamespace(device_prefetch=True, prefetch_device=device),
+        local_rank=0,
+    ) is source
+
+
+def test_negative_rank_prefetch_preserves_current_device(monkeypatch):
+    from parascale.runtime.training import prefetch
+
+    fake = SimpleNamespace(device=str, cuda=SimpleNamespace(is_available=lambda: True))
+    monkeypatch.setitem(sys.modules, "torch", fake)
+    monkeypatch.setattr(prefetch, "DeviceStreamPrefetchIterator", lambda torch, source, device: device)
+    assert prefetch.maybe_device_prefetch_iterator(
+        iter([]), config=SimpleNamespace(device_prefetch=True), local_rank=-1,
+    ) == "cuda"

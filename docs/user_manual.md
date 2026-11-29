@@ -426,11 +426,13 @@ ParaScale 的数据层主要覆盖：
 | `prefetch_factor` | 增加 DataLoader 预取深度 |
 | `persistent_workers` | 避免每个 epoch 反复创建 worker |
 | `pin_memory` | CUDA 场景下加速 host-to-device 传输 |
-| `device_prefetch` / `cuda_prefetch` | 尝试把 H2D 传输和计算重叠 |
+| `device_prefetch` / `cuda_prefetch` | 使用 CUDA/NPU 独立流，尝试把设备传输和计算重叠；默认关闭 |
 | tensor cache | 缓存昂贵图像预处理结果 |
 | processor cache | 缓存多模态 processor 结果 |
 
 如果 benchmark 中 `dataloader_wait_ms` 偏高，优先检查数据路径、磁盘吞吐、worker 数、cache 命中率和 batch 形状分布。
+
+设备流预取不等同于 CPU 数据加载并行，也不会增加容器 `/dev/shm`。开启前应固定模型、数据、精度、batch 和 worker 数做配对测试；不要仅因设备支持预取就默认启用。`device_prefetch_h2d_ms` 和 `device_prefetch_wait_ms` 是主机侧调用耗时，不是经过设备同步的传输或等待时间。直接使用预取迭代器时，输入设备张量应在源设备当前流上就绪，输出交付到调用 `next()` 时的当前流；调用方后续换流使用需自行建立同步关系。
 
 ## 10. Benchmark 与报告
 
