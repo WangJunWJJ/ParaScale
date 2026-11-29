@@ -205,7 +205,7 @@ def validate_native_assets(root: Path) -> None:
             raise ValueError(f"Unsupported custom native diffusion component: {name}")
 
 
-def native_run(config):
+def native_run(config, *, unet_transform=None):
     """Direct Diffusers control; never calls a ParaScale model or inference runner."""
     import diffusers
     import numpy as np
@@ -238,6 +238,8 @@ def native_run(config):
         pipeline.unet = torch.compile(
             pipeline.unet, mode=spec.compile_mode, fullgraph=True, dynamic=False
         )
+    if unet_transform is not None:
+        pipeline.unet = unet_transform(pipeline.unet)
     batches = list(
         iter_prompt_batches(
             spec.input_path,
