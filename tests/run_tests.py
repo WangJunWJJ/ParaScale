@@ -53,7 +53,7 @@ def run_distributed_smoke(backend, env):
     if importlib.util.find_spec("torch") is None:
         print("\n[ParaScale distributed smoke] skipped: torch is not installed")
         return
-    backends = ["fsdp", "deepspeed"] if backend == "all" else [backend]
+    backends = ["native", "fsdp", "deepspeed"] if backend == "all" else [backend]
     for name in backends:
         run(
             [

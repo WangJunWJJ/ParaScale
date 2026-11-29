@@ -135,7 +135,7 @@ def build_plan(case: Case, env: dict, directory: Path, train: str, infer: str) -
         }
         plan["configs"]["train.json"] = config
         prefix = [sys.executable, "-m", "torch.distributed.run", "--nnodes=1",
-                  "--master-addr=127.0.0.1", "--master-port=29507", f"--nproc-per-node={case.gpus}",
+                  "--standalone", f"--nproc-per-node={case.gpus}",
                   "--no-python", train, "run", "--config", str(directory / "train.json")]
         plan["commands"] = [prefix + ["--output", str(directory / "train-result.json")],
                             prefix + ["--resume-latest", "--output", str(directory / "resume-result.json")]]

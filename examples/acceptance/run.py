@@ -136,7 +136,7 @@ def _verify(case, directory, steps):
         return {"version": versions[0]}
     if case.kind == "parallel":
         train, resume = read("train-result.json"), read("resume-result.json")
-        metrics = check_training(train, resume, steps)
+        metrics = check_training(train, resume, steps, layout=case.layout)
         for payload in (train, resume):
             checkpoint = Path(payload["checkpoint"]["path"]).resolve()
             if not checkpoint.is_relative_to(directory) or not checkpoint.is_dir() or not any(checkpoint.iterdir()):

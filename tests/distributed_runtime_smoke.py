@@ -14,7 +14,7 @@ import os
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="ParaScale distributed backend smoke")
-    parser.add_argument("--backend", choices=["fsdp", "deepspeed"], required=True)
+    parser.add_argument("--backend", choices=["native", "fsdp", "deepspeed"], required=True)
     args = parser.parse_args()
 
     if importlib.util.find_spec("torch") is None:
@@ -49,7 +49,8 @@ def main() -> int:
 
         model = nn.Linear(4, 2).to(local_rank)
         optimizer = optim.AdamW(model.parameters(), lr=1e-3)
-        config = ParaScaleConfig(training_backend=args.backend)
+        backend_name = "native_ddp" if args.backend == "native" else args.backend
+        config = ParaScaleConfig(training_backend=backend_name)
         runtime_backend = create_runtime_training_backend(
             model=model,
             optimizer=optimizer,
@@ -66,7 +67,7 @@ def main() -> int:
         dist.barrier()
         if dist.get_rank() == 0:
             print(
-                f"[ParaScale distributed smoke] backend={args.backend} "
+                f"[ParaScale distributed smoke] backend={backend_name} "
                 f"train_step=ok world_size={dist.get_world_size()}"
             )
     finally:

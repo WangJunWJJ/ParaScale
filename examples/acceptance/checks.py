@@ -56,12 +56,21 @@ def check_inference(payload: dict, kind: str) -> dict:
     return dict(metrics)
 
 
-def check_training(train: dict, resume: dict, steps: int) -> dict:
+def check_training(train: dict, resume: dict, steps: int, *, layout: tuple[int, int, int]) -> dict:
     """Check bounded updates and fresh-process continuation, not numerical parity."""
     for payload, initial, final in ((train, 0, steps), (resume, steps, 2 * steps)):
         real_payload(payload)
         if payload.get("backend") != "native_parallel" or payload.get("runtime_status") != "real_distributed":
             raise ValueError("unexpected training runtime")
+        plan = payload.get("plan")
+        topology = plan.get("topology") if isinstance(plan, dict) else None
+        if not isinstance(topology, dict):
+            raise ValueError("missing parallel layout evidence")
+        actual = tuple(topology.get(name) for name in ("dp_size", "tp_size", "pp_size"))
+        world_size = plan.get("world_size")
+        if (any(type(size) is not int for size in actual) or actual != layout
+                or type(world_size) is not int or world_size != math.prod(layout)):
+            raise ValueError("training parallel layout differs from selected case")
         if (payload.get("initial_step"), payload.get("global_step"), payload.get("completed_updates")) != (initial, final, steps):
             raise ValueError("training did not continue the expected updates")
         if payload.get("checkpoint", {}).get("step") != final or not payload["checkpoint"].get("path"):
@@ -73,6 +82,7 @@ def check_training(train: dict, resume: dict, steps: int) -> dict:
             raise ValueError("missing training loss evidence")
         positive(payload["scored_tokens_per_second"])
     return {"trained_step": steps, "resumed_step": 2 * steps,
+            "parallel_layout": dict(zip(("dp_size", "tp_size", "pp_size"), layout)),
             "train_scored_tokens_per_second": train["scored_tokens_per_second"],
             "resume_scored_tokens_per_second": resume["scored_tokens_per_second"],
             "timing_scope": train.get("timing_scope"),

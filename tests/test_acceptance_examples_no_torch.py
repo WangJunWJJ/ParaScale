@@ -51,6 +51,8 @@ def test_parallel_plan_preserves_global_batch_and_product_entry(tmp_path):
     assert config["training"]["batch_size"] * config["training"]["gradient_accumulation_steps"] * 2 == 8
     assert config["parascale"]["pipeline_parallel_size"] == 2
     assert "--no-python" in plan["commands"][0]
+    assert "--standalone" in plan["commands"][0]
+    assert not any(arg.startswith("--master-port") for arg in plan["commands"][0])
     assert "train" in plan["commands"][0] and "run" in plan["commands"][0]
     assert "--resume-latest" in plan["commands"][1]
 
@@ -117,15 +119,30 @@ def training_payload(step, initial):
         "resume_selection": {"step": initial},
         "scored_tokens_per_second": 5.0, "metrics_history": [{"loss": 2.0}],
         "timing_scope": "includes checkpoints",
+        "plan": {"topology": {"dp_size": 2, "tp_size": 1, "pp_size": 1}, "world_size": 2},
     }
 
 
 def test_training_requires_actual_continuation_and_checkpoint():
     train, resume = training_payload(2, 0), training_payload(4, 2)
-    assert check_training(train, resume, 2)["resumed_step"] == 4
+    assert check_training(train, resume, 2, layout=(2, 1, 1))["resumed_step"] == 4
     resume["initial_step"] = 0
     with pytest.raises(ValueError):
-        check_training(train, resume, 2)
+        check_training(train, resume, 2, layout=(2, 1, 1))
+
+
+@pytest.mark.parametrize("phase", ["train", "resume"])
+@pytest.mark.parametrize("plan", [
+    {},
+    {"topology": {"dp_size": 1, "tp_size": 2, "pp_size": 1}, "world_size": 2},
+    {"topology": {"dp_size": 2, "tp_size": 1, "pp_size": 1}, "world_size": 1},
+    {"topology": {"dp_size": 2, "tp_size": True, "pp_size": 1}, "world_size": 2},
+])
+def test_training_rejects_missing_or_wrong_parallel_layout(phase, plan):
+    train, resume = training_payload(2, 0), training_payload(4, 2)
+    (train if phase == "train" else resume)["plan"] = plan
+    with pytest.raises(ValueError, match="parallel layout"):
+        check_training(train, resume, 2, layout=(2, 1, 1))
 
 
 def test_unknown_case_and_existing_output_rejected(tmp_path):
