@@ -12,8 +12,8 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
+from parascale.core.files import file_sha256 as _digest
 from parascale.parallel.checkpoint_context import canonical_checkpoint_context
-from parascale.parallel.distributed_checkpoint import _digest
 from parascale.workloads.causal_lm_assets import model_asset_hashes as _model_assets
 
 
@@ -30,6 +30,7 @@ def _implementation_hashes() -> dict[str, str]:
             "workloads/specs/causal_lm.py",
             "communication/hooks.py",
             "core/distributed/coordination.py",
+            "core/files.py",
             "data/text/__init__.py",
             "data/text/artifact.py",
             "data/text/batches.py",

@@ -7,20 +7,11 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 from pathlib import Path
 
+from parascale.core.files import file_sha256
 from parascale.parallel.checkpoint_manifest import unique_json_object
-
-
-def file_sha256(path: str | Path) -> str:
-    """Hash a local file with bounded one-MiB reads, without deserialization."""
-    digest = hashlib.sha256()
-    with Path(path).open("rb") as stream:
-        for block in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
 
 
 def model_asset_hashes(root: Path, *, include_weights: bool = True) -> dict[str, str]:

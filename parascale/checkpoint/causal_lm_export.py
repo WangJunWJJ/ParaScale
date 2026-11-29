@@ -16,7 +16,7 @@ from typing import Any
 from parascale.checkpoint.io import atomic_binary_writer
 from parascale.checkpoint.manager import CheckpointManager
 from parascale.checkpoint.recovery import _validate_training_contract
-from parascale.workloads.causal_lm_assets import file_sha256
+from parascale.core.files import file_sha256
 
 
 def _load_student(manager, manifest, model_path):

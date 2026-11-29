@@ -10,7 +10,7 @@ import os
 import time
 from pathlib import Path
 
-from parascale.workloads.causal_lm_assets import file_sha256
+from parascale.core.files import file_sha256
 
 from .runner import InferenceRunner
 from .tasks.text import TextInferenceTaskAdapter

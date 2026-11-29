@@ -8,7 +8,6 @@
 from __future__ import annotations
 
 import errno
-import hashlib
 import json
 import os
 from collections.abc import Mapping
@@ -18,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from parascale.contracts.checkpoint import CheckpointRuntime
+from parascale.core.files import file_sha256 as _digest
 
 from .checkpoint_context import canonical_checkpoint_context
 from .checkpoint_manifest import (
@@ -27,14 +27,6 @@ from .checkpoint_manifest import (
 from .checkpoint_manifest import (
     unique_json_object as _unique_json_object,
 )
-
-
-def _digest(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for block in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
 
 
 @contextmanager

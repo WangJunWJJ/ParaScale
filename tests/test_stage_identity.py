@@ -272,6 +272,7 @@ def test_implementation_change_invalidates_context(inputs, monkeypatch):
     [
         "workloads/causal_lm_model.py",
         "workloads/causal_lm_assets.py",
+        "core/files.py",
         "data/text/__init__.py",
         "data/text/artifact.py",
         "data/text/batches.py",

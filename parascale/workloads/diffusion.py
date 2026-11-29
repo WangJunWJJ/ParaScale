@@ -10,8 +10,8 @@ import json
 import os
 from pathlib import Path
 
+from parascale.core.files import file_sha256
 from parascale.data.text.prompts import iter_prompt_batches
-from parascale.workloads.causal_lm_assets import file_sha256
 from parascale.workloads.specs.diffusion import DiffusionInferenceSpec
 
 
