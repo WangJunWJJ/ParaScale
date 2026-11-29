@@ -12,7 +12,12 @@ import json
 from pathlib import Path
 from typing import Any, Dict, Mapping
 
-from parascale.commands.common import load_config_file
+from parascale.commands.benchmark_common import (
+    add_pipeline_cache_arguments,
+    benchmark_payload_failed,
+)
+from parascale.commands.common import emit_json, load_config_file
+from parascale.commands.errors import EXIT_BENCHMARK
 from parascale.commands.launcher import (
     benchmark_matrix_env,
     run_matrix_command,
@@ -40,11 +45,6 @@ from parascale.commands.stability_resume import (
 
 
 def register_stability_parser(subparsers: argparse._SubParsersAction) -> None:
-    from parascale.commands.benchmark import (
-        add_pipeline_cache_arguments,
-        cmd_benchmark_stability,
-    )
-
     parser = subparsers.add_parser(
         "benchmark-stability",
         help="Run long-window stability and resume stress benchmarks.",
@@ -152,6 +152,12 @@ def register_stability_parser(subparsers: argparse._SubParsersAction) -> None:
         help="Generate configs and commands without launching training.",
     )
     parser.set_defaults(func=cmd_benchmark_stability)
+
+
+def cmd_benchmark_stability(args: argparse.Namespace) -> int:
+    payload = run_benchmark_stability_from_args(args)
+    emit_json(payload, args.output)
+    return EXIT_BENCHMARK if benchmark_payload_failed(payload) else 0
 
 
 def run_benchmark_stability_from_args(args: argparse.Namespace) -> Dict[str, Any]:

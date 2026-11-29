@@ -53,7 +53,7 @@ def test_checkpoint_validation_failure_returns_exit_five(monkeypatch, capsys):
 
 def test_failed_benchmark_subrun_returns_exit_six(monkeypatch, capsys, tmp_path):
     monkeypatch.setattr(
-        "parascale.commands.benchmark.run_benchmark_matrix_from_args",
+        "parascale.commands.benchmark_matrix.run_benchmark_matrix_from_args",
         lambda _args: {
             "mode": "benchmark_matrix",
             "dry_run": False,
