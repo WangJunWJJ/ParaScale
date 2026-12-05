@@ -146,10 +146,13 @@ class OnlineDistillationLoss:
             ),
             config=self.config,
         )
+        total, hard, soft = torch.stack(
+            (result.total.detach(), result.hard_loss.detach(), result.soft_loss.detach())
+        ).cpu().tolist()
         self.last_metrics = {
-            "total": result.total.detach().item(),
-            "hard_loss": result.hard_loss.detach().item(),
-            "soft_loss": result.soft_loss.detach().item(),
+            "total": total,
+            "hard_loss": hard,
+            "soft_loss": soft,
             "valid_count": result.valid_count,
         }
         return result.total

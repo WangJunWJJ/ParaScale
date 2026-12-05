@@ -120,8 +120,12 @@ def distillation_loss(
         raise ValueError("no valid positions for distillation")
     s = student_logits[valid].float()
     t = teacher_logits.detach()[valid].float()
-    if not torch.isfinite(s).all() or not torch.isfinite(t).all():
-        raise ValueError("logits must be representable in FP32")
+    # Finite FP16/BF16/FP32 inputs remain finite in FP32. Only wider inputs
+    # need another scan after conversion; the full inputs were checked above.
+    for original, converted in ((student_logits, s), (teacher_logits, t)):
+        if torch.finfo(original.dtype).max > torch.finfo(torch.float32).max:
+            if not torch.isfinite(converted).all():
+                raise ValueError("logits must be representable in FP32")
     hard = s.new_zeros(())
     soft = s.new_zeros(())
     if config.alpha < 1:
@@ -129,14 +133,16 @@ def distillation_loss(
     if config.alpha > 0:
         log_s = F.log_softmax(s / config.temperature, dim=-1)
         log_t = F.log_softmax(t / config.temperature, dim=-1)
-        if not torch.isfinite(log_s).all() or not torch.isfinite(log_t).all():
+        if not (torch.isfinite(log_s).all() & torch.isfinite(log_t).all()):
             raise ValueError(
                 "distillation log probabilities are not finite in FP32; reduce logits magnitude or adjust temperature"
             )
         soft = (log_t.exp() * (log_t - log_s)).sum(-1).mean() * config.temperature**2
     total = (1 - config.alpha) * hard + config.alpha * soft
-    for name, value in (("hard_loss", hard), ("soft_loss", soft), ("total", total)):
-        if not torch.isfinite(value).all():
+    # Transfer the three validation flags together, retaining specific errors.
+    finite = torch.isfinite(torch.stack((hard, soft, total))).cpu().tolist()
+    for name, valid_loss in zip(("hard_loss", "soft_loss", "total"), finite):
+        if not valid_loss:
             raise ValueError(
                 f"distillation {name} is not finite in FP32; reduce logits magnitude or adjust temperature"
             )
