@@ -28,6 +28,7 @@ from .checkpointing import CheckpointController
 from .coordination import coordinated_call
 from .data_state import DataResumeController
 from .fit_loop import FitLoopRunner
+from .loss_health import require_active_loss_health, require_finite_loss
 from .memory import RuntimeMemoryTracker
 from .metrics import (
     RuntimeMetrics,
@@ -74,6 +75,7 @@ class TrainEngine:
     objective_metadata: Dict[str, Any] = field(default_factory=dict)
     scheduler: Any = None
     scheduler_metadata: Dict[str, Any] = field(default_factory=dict)
+    _loss_health_failed: bool = field(default=False, init=False, repr=False)
 
     def __post_init__(self) -> None:
         if self.precision is None:
@@ -136,6 +138,7 @@ class TrainEngine:
         checkpoint_interval: Optional[int] = None,
         checkpoint_on_last_step: bool = True,
     ) -> TrainState:
+        require_active_loss_health(self)
         validate_legacy_parallelism(self.config, self.strategy_plan)
         if dataloader is None:
             raise ValueError("TrainEngine.fit requires a dataloader.")
@@ -340,6 +343,18 @@ class TrainEngine:
         return self.record_step({"batch_size": size})
 
     def backward(self, loss: Any) -> None:
+        require_active_loss_health(self)
+        try:
+            require_finite_loss(
+                loss,
+                getattr(self.training_backend, "name", None) or self._backend_name(),
+                zero_stage=getattr(self.config, "zero_stage", 0),
+            )
+        except FloatingPointError:
+            # Accumulation may already hold gradients. Never silently retry or
+            # permit an optimizer step through this engine after rejection.
+            self._loss_health_failed = True
+            raise
         if self.precision.backward(loss):
             return
         backend = self.training_backend or create_runtime_training_backend(
@@ -348,6 +363,7 @@ class TrainEngine:
         backend.backward(loss)
 
     def step(self, optimizer: Any = None) -> bool:
+        require_active_loss_health(self)
         if self.precision.step(optimizer):
             return self.precision.optimizer_updated
         backend = self.training_backend or create_runtime_training_backend(
@@ -402,6 +418,7 @@ class TrainEngine:
         *,
         scheduler: Any = None,
     ) -> Any:
+        require_active_loss_health(self)
         return CheckpointController(self).save(
             checkpoint_manager,
             step,
