@@ -12,8 +12,13 @@ from torch import nn
 from parascale.core.model_transform import validate_artifact
 
 from .fake_quantize import FakeQuantizedConv2d, FakeQuantizedLinear
-from .inference_gemlite import GemliteInt8Linear, _load_gemlite
 from .quantized_layers import QuantizedConv2d, QuantizedLinear
+
+
+def _load_gemlite():
+    from .inference_gemlite import _load_gemlite as load
+
+    return load()
 
 
 def _validate_layer(layer, name):
@@ -81,7 +86,8 @@ def _validate_layer(layer, name):
         raise ValueError(f"{name}: reference weights or bias overflow BF16")
 
 
-def _select_reference_layers(model):
+def _select_reference_layers(model, *, validate_layer=None):
+    validate_layer = _validate_layer if validate_layer is None else validate_layer
     functional_parents = {
         name
         for name, layer in model.named_modules()
@@ -111,7 +117,7 @@ def _select_reference_layers(model):
             not parent or name.startswith(parent + ".") for parent in functional_parents
         ):
             raise ValueError(f"{name}: functional weight access is unsupported")
-        _validate_layer(layer, name or "<root>")
+        validate_layer(layer, name or "<root>")
         selected[name] = layer
     if not selected:
         raise ValueError("no converted reference INT8 layers found")
@@ -119,6 +125,8 @@ def _select_reference_layers(model):
 
 
 def _pack_reference_layer(layer, processor):
+    from .inference_gemlite import GemliteInt8Linear
+
     # GemLite may retain views of its inputs. Never alias the canonical artifact.
     codes = layer.packed_weight.reshape(layer.weight_shape).detach().clone()
     scales = layer.weight_scale.detach().clone()
@@ -158,14 +166,16 @@ def _pack_reference_layer(layer, processor):
     return GemliteInt8Linear(kernel)
 
 
-def prepare_quantized_inference_model(model, *, inplace=False):
-    """Pack loaded PTQ/QAT INT8 codes for GemLite BF16 CUDA inference.
+def prepare_quantized_inference_model(model, *, inplace=False, backend="gemlite_int8"):
+    """Pack canonical INT8 codes for explicit CUDA or NPU BF16 execution.
 
-    Move the converted/reference-loaded model to CUDA BF16 and eval mode first.
+    Move the reference model to the backend's device, BF16 and eval mode first.
     Every reference quantized layer must satisfy this backend's contract; no
-    layer is silently skipped. Codes and FP32 scales are not requantized.
+    layer is silently skipped. GemLite preserves codes and FP32 scales.
+    ``backend='npu_int8'`` requires NPU BF16 and caches rounded BF16 runtime
+    scales while preserving canonical INT8 codes and FP32 scale buffers.
     BF16 kernel numerics still require quality validation. Use inference_mode
-    when executing the result, and compile only after preparation.
+    when executing the result. NPU compilation/graph capture is not qualified.
 
     Persist the canonical reference checkpoint, not this runtime representation.
     With inplace=True a backend failure can leave a partially replaced model;
@@ -176,9 +186,15 @@ def prepare_quantized_inference_model(model, *, inplace=False):
         raise TypeError("model must be a torch.nn.Module")
     if type(inplace) is not bool:
         raise TypeError("inplace must be a boolean")
+    if backend not in ("gemlite_int8", "npu_int8"):
+        raise ValueError("backend must be gemlite_int8 or npu_int8")
     if any(layer.training for layer in model.modules()):
         raise ValueError("Call model.eval() before artifact fusion")
     validate_artifact(model)
+    if backend == "npu_int8":
+        from .inference_npu import prepare_npu_int8
+
+        return prepare_npu_int8(model, inplace=inplace)
     selected = _select_reference_layers(model)
     devices = {t.device for t in (*model.parameters(), *model.buffers())}
     if len(devices) != 1 or next(iter(devices)).type != "cuda":

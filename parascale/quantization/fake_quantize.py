@@ -79,7 +79,14 @@ class FakeQuantize(TensorStateModule):
     def _fake_quantize(self, x, scale, zero_point):
         qmin, qmax = self.config.get_qmin_qmax()
         work = x.float()
-        if self.config.per_channel and x.ndim > 1:
+        if x.device.type == "npu":
+            from .fake_quantize_npu import fake_quantize_npu
+
+            result = fake_quantize_npu(
+                work, scale, zero_point, qmin, qmax,
+                per_channel=self.config.per_channel,
+            )
+        elif self.config.per_channel and x.ndim > 1:
             result = torch.fake_quantize_per_channel_affine(
                 work,
                 scale.float().reshape(-1),
