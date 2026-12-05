@@ -13,10 +13,11 @@ ParaScale distinguishes ordinary data-parallel backends from stage execution:
 
 ## Scope
 
-The execution target is one CUDA/NCCL node with at most four GPUs. Install
-`pip install -e '.[parallel]'` in an isolated environment. This path pins
-PyTorch 2.9.1; older prerelease PyTorch 2.5 builds encountered upstream FSDP2
-checkpoint and DDP/pipeline composition failures during development.
+The explicit Python executor supports single-node CUDA/NCCL and Ascend/HCCL
+through the same topology, model partitioning and pipeline schedules. CUDA uses
+PyTorch 2.9.1 (`pip install -e '.[parallel]'` in an isolated environment). The
+Ascend path requires PyTorch 2.7.1 and torch-npu 2.7.1.post4 in a matching CANN
+environment; do not install the CUDA-oriented `parallel` extra over that runtime.
 
 | Mode | DP | TP | PP | Data parallel execution |
 | --- | ---: | ---: | ---: | --- |
@@ -27,12 +28,43 @@ checkpoint and DDP/pipeline composition failures during development.
 | DP + TP | 2 | 2 | 1 | FSDP2 sharded DP |
 | DP + PP | 2 | 1 | 2 | DDP |
 | TP + PP | 1 | 2 | 2 | none |
+| DP + TP + PP | 2 | 2 | 2 | FSDP2 sharded DP |
 
 These are the admission/test matrix, not a blanket compatibility guarantee for
-all models. Keep run results in the selected output directory. Full
-DP2 x TP2 x PP2 requires eight ranks and is rejected, not simulated on four GPUs.
-Ascend, multi-node execution, FP16/GradScaler, variable shapes, interleaved stages and
-unvalidated topology combinations are outside this implementation's boundary.
+all models. Full DP2 x TP2 x PP2 requires eight physical devices, not simulation
+on four devices. The available A6000 validation host covers at most four GPUs;
+GPU eight-rank 3D still requires separate hardware qualification.
+
+Ascend admits the layouts above with FP32 computation, forward-only evaluation,
+and same-topology rank checkpoints including the current NPU's RNG state.
+NPU DCP checkpoints are explicitly rejected. Select `runtime.device: npu`
+for the `native_parallel` Llama CLI; `auto` retains the CUDA default. The GPU
+CLI remains limited to four GPUs; eight-GPU 3D uses the experimental Python API
+pending hardware qualification. The NPU CLI admits DP2 x TP2 x PP2 on eight NPUs.
+NPU BF16/FP16, multi-node
+execution, variable shapes, interleaved stages and other topology combinations
+are outside this implementation's boundary. Numerical smoke tests do not
+establish full-model quality, long-run recovery or performance gains.
+
+## Platform Boundaries
+
+`parallel/platform_adapters/cuda.py` and `npu.py` own accelerator-specific
+runtime qualification, collective metric precision, synchronization and device
+initialization policy. `parallel/platform.py` selects a built-in adapter;
+selection alone does not import `torch_npu`. Runtime qualification precedes
+device selection, process-group creation and model loading in the stage CLI.
+The CPU adapter supports unit-test helpers, not production stage execution.
+
+Training, evaluation, topology and checkpoint transactions remain shared.
+Torch-version-specific pipeline and DTensor behavior remains separate from
+device policy. No additional collective, stream or background worker is added.
+
+Stage evaluation and data-iterator recovery preserve host/CPU randomness plus
+only the current rank's accelerator and DTensor tracker. They do not enumerate
+other visible devices. The generic data-resume controller accepts a context
+factory; ordinary workload behavior and checkpoint RNG formats are unchanged.
+Checkpoint execution identities include the adapters and stage RNG helper, so
+the existing same-source recovery requirement still applies.
 
 ## Unified Training CLI
 
@@ -44,7 +76,7 @@ torchrun commands. Even one-rank execution requires torchrun metadata.
 
 `training.gradient_accumulation_steps` is the microbatch count. Global batch
 counts DP replicas only. `training.max_steps` means additional optimizer updates
-per invocation, including resume. FP32/BF16 computation, AdamW, fixed token
+per invocation, including resume. FP32 (and CUDA BF16) computation, AdamW, fixed token
 blocks, and the layouts below are admitted; QAT, distillation, activation
 checkpointing, FP16 and unrelated backend options are explicitly rejected on
 this path. They remain separate capabilities of their supported runtimes.
@@ -65,8 +97,9 @@ quality/performance certification.
 
 ## Python API
 
-Initialize `torch.distributed` with NCCL under `torchrun`, set the CUDA device to
-`LOCAL_RANK`, and construct only this rank's local stage on that device:
+Initialize `torch.distributed` with NCCL (CUDA) or HCCL (Ascend) under `torchrun`,
+set the corresponding device to `LOCAL_RANK`, and construct only this rank's
+local stage on that device. Import `torch_npu` before selecting an NPU device:
 
 ```python
 from parascale.parallel import DistributedParallelConfig
@@ -86,6 +119,51 @@ optimizer.step()
 `local_stage`, `example_microbatch`, `mean_loss`, the TP plan and data are supplied
 by the caller; this fragment is an integration contract, not a standalone model.
 The runnable example below supplies all of them.
+
+### Cross-Accelerator Numerical Check
+
+`tests/benchmarks/scripts/validate_accelerator_parallel.py` compares a two-block
+MLP against unsharded FP32 training for four updates, checking loss, outputs,
+gradients, parameters and AdamW moments on every participating rank. It uses
+synthetic data and is a correctness test, not a throughput or model-quality test.
+Run from the repository root and create a fresh output directory, for example:
+
+```bash
+mkdir -p /tmp/parascale-3d-check
+PYTHONPATH=. PARASCALE_TEST_OPTIMIZER=adamw PARASCALE_TEST_SCHEDULE=1f1b \
+HCCL_NPU_SOCKET_PORT_RANGE=auto HCCL_HOST_SOCKET_PORT_RANGE=auto \
+torchrun --standalone --nproc_per_node=8 \
+  tests/benchmarks/scripts/validate_accelerator_parallel.py \
+  npu 2 2 2 /tmp/parascale-3d-check
+```
+
+For CUDA use `cuda` and omit the HCCL settings. Four-device checks use
+`--nproc_per_node=4` with `2 2 1`, `2 1 2`, or `1 2 2` (DP, TP, PP).
+Use the default `gpipe` schedule when PP=1; `1f1b` requires PP=2.
+The default optimizer is SGD; set `PARASCALE_TEST_OPTIMIZER=adamw` to check
+AdamW state. Apply launcher/job timeouts and retain rank JSON only as local
+validation evidence, not as generated source files.
+
+`validate_accelerator_recovery.py` adds evaluation before/after training,
+parameter/optimizer ownership checks, independent-process continuation, and a
+corrupted-file negative control. Run all three phases against one fresh root;
+each `torchrun` invocation creates a new set of processes:
+
+```bash
+for phase in reference resume corrupt; do
+  PYTHONPATH=. PARASCALE_TEST_SCHEDULE=1f1b \
+  HCCL_NPU_SOCKET_PORT_RANGE=auto HCCL_HOST_SOCKET_PORT_RANGE=auto \
+  torchrun --standalone --nproc_per_node=8 \
+    tests/benchmarks/scripts/validate_accelerator_recovery.py \
+    npu 2 2 2 "$phase" /tmp/parascale-3d-recovery || break
+done
+```
+
+The reference saves after update 2 and continues to update 4; resume reconstructs
+the trainer and matches updates 3/4, optimizer moments, RNG and runtime cursor.
+The corrupt phase changes a copy, not the original checkpoint, and requires
+every rank to reject it before mutation. This remains a small synthetic
+correctness gate, not long-run fault tolerance or a model-quality benchmark.
 
 - Rank coordinates are `(DP, PP, TP)`, with TP varying fastest. Singleton mesh
   dimensions are omitted for upstream FSDP2 composition.
@@ -108,8 +186,9 @@ The runnable example below supplies all of them.
   microbatch. Intermediate forward/backward passes use DDP's `no_sync` context.
   FSDP2 and pipeline schedules retain their own synchronization behavior.
 - Output tensors are opt-in via `forward_backward(..., return_outputs=True)` and
-  returned only on the last PP stage. The default avoids auxiliary retention and
-  concatenation of microbatch logits in both execution paths. When requested,
+  returned only on the last PP stage. The default avoids concatenation of
+  microbatch logits. Torch 2.7.1 still needs output-chunk references for native
+  pipeline sends and retains them until the schedule completes. When requested,
   pipeline outputs retain native order/dtype; the schedule releases its output
   chunk references after the call, while the returned tensor remains caller-owned.
   Native GPipe still retains forward graphs until backward and allocates receive
@@ -268,7 +347,7 @@ stage, cursor, objective = build_causal_lm_stage_components(
 ```
 
 The explicit launcher size must match the topology. The returned stage is on
-CPU; unowned source layers are released before the caller moves it to CUDA.
+CPU; unowned source layers are released before the caller moves it to CUDA/NPU.
 Construct `DistributedTrainer` with `summed_loss=objective` and the stage's TP
 plan, then construct the optimizer against its final local parameters. Do not
 construct an optimizer before TP/DP wrapping. `parascale.optimizers.build_optimizer`
@@ -303,7 +382,7 @@ a cursor snapshot alone is not a training recovery checkpoint.
 
 All ranks call `save_checkpoint(new_directory, optimizer, step=...)` and
 `load_checkpoint(directory, optimizer)`. Rank-local PyTorch state includes model,
-optimizer and Torch CPU/CUDA RNG. SHA-256-checked files are published before the
+optimizer and Torch CPU/current-accelerator RNG. SHA-256-checked files are published before the
 final manifest; an existing committed directory cannot be overwritten.
 All ranks must agree on the canonical checkpoint directory, topology and step
 before saving, and on the directory and complete manifest before loading any
@@ -366,8 +445,18 @@ failure inside native collectives still requires launcher-level teardown.
 Pass `runtime=StageTrainingCheckpoint(...)` to both save and load to include
 the existing engine's committed token cursor, update/sample counters, scheduler
 and Python/NumPy RNG in the same checksummed rank file. The executor continues to
-own Torch CPU and its current CUDA device RNG. This supports one device per rank,
+own Torch CPU and its current CUDA or NPU device RNG. CUDA/NPU checkpoint RNG
+payloads are distinct; cross-accelerator recovery is rejected. This supports one device per rank,
 not arbitrary user generators or RNG streams on other devices.
+
+Pinned native DTensor RNG is part of the same recovery boundary. Torch 2.7.1
+keeps a separate seed/offset tracker; evaluation preserves it and rank
+checkpoints restore it along with default device RNG. NPU payloads require an
+explicit `dtensor_rng` field, including `null` when no tracker exists; older
+experimental NPU payloads without this field are rejected rather than guessing
+an unrecorded state. Custom tracker classes are not supported. Add
+`--dtensor-rng` to all phases of `validate_accelerator_recovery.py` with TP=2 to
+verify random operations that actually affect training gradients.
 
 ```python
 from parascale.optimizers.schedule import SchedulerSpec
@@ -409,7 +498,7 @@ application failure requires process teardown and a fresh restart.
 
 The reusable fresh-process validator uses a pretrained Llama and a corpus made
 by `prepare-text`. Run each command in a separate process, with the same visible
-GPUs, arguments and runtime. Allow space for model plus optimizer shards.
+devices, arguments and runtime. Allow space for model plus optimizer shards.
 
 ```bash
 torchrun --standalone --nproc_per_node=2 tests/benchmarks/scripts/validate_stage_recovery.py \
@@ -425,6 +514,17 @@ Use four processes with `--dp 2 --tp 2`, or `--tp 2 --pp 2` and optional
 after a saved update2 against uninterrupted training, including exact local
 parameter/optimizer hashes, data blocks, LR and RNG. It does not establish
 convergence, long-run reliability, public CLI integration or throughput speedup.
+
+For the pinned Ascend runtime, add `--accelerator npu` to both invocations.
+The validator selects FP32 and HCCL; CUDA retains its BF16 qualification path.
+Use `--tp 2 --pp 2 --dp 2` with eight processes for the supported NPU 3D
+layout. Add `--checkpoint-state-probe` to both commands to perturb scheduler,
+cursor and random state before loading, and add `--evaluation-corpus` plus
+`--evaluation-max-batches 2` to the resume command to check that held-out
+evaluation preserves continuation state. The validation corpus must be a
+separate prepared split, not the training corpus. Use the same schedule and
+sequence length for both processes. GPU eight-rank execution is not qualified
+by an NPU result.
 
 ### Discovery And Retention
 

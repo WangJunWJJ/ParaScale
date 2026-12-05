@@ -1,5 +1,42 @@
 # Native Parallel TinyLlama Training
 
+## FP32 CLI Acceptance With Evaluation
+
+For matched real TinyLlama GPU/NPU functional acceptance, use the new
+`acceptance_tp2.yaml` or `acceptance_pp2.yaml` and follow the
+[shared train/evaluation/rank-resume workflow](../../acceptance/tinyllama_native_parallel/README.md).
+These are separate from the BF16 timing examples below: FP32, length 128,
+microbatch 1, accumulation 4, global batch 4, GPipe, two updates per invocation,
+two held-out evaluation windows and rank checkpoints. The model remains the
+original 22-layer TinyLlama 1.1B with 32 query heads and 4 KV heads.
+
+Use a dedicated Linux CUDA environment with the pinned Torch/torchvision pair:
+
+```bash
+python -m pip install -e '.[parallel]' 'transformers==4.51.3' sentencepiece
+python - <<'PY'
+import torch, torchvision, transformers
+assert torch.__version__.split('+')[0] == '2.9.1'
+assert torchvision.__version__.split('+')[0] == '0.24.1'
+assert transformers.__version__ == '4.51.3'
+assert torch.cuda.is_available()
+print(torch.__version__, torchvision.__version__, transformers.__version__)
+PY
+export CUDA_VISIBLE_DEVICES=0,1
+CONFIG=examples/gpu/example_012_native_parallel_training/acceptance_tp2.yaml
+NPROC=2
+RESULTS=/data/acceptance/tinyllama-cuda-tp2
+```
+
+For PP2, change the config filename and result suffix from `tp2` to `pp2`.
+Set device visibility before any training process and use a CUDA-enabled Torch
+build compatible with the driver. Edit the YAML's literal paths, then execute
+the shared workflow. No `torch_npu` dependency is needed. Do not use the NPU
+eight-rank config on CUDA: the GPU CLI limit remains four ranks. The new configs
+are acceptance recipes, not newly measured hardware or performance results.
+
+## Existing BF16 Training Recipes
+
 Run genuine pretrained TinyLlama 1.1B on WikiText training text through the unified
 `causal_lm` CLI with `training_backend: native_parallel`. This example is not a
 synthetic model, a benchmark training loop, or an acceleration claim. It targets

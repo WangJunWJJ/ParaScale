@@ -3,6 +3,11 @@
 Examples are organized by hardware target while keeping the framework entrypoint
 and runtime architecture unified.
 
+For real TinyLlama 1.1B GPU/NPU training with held-out evaluation and durable
+rank-checkpoint resume, see the [native-parallel acceptance recipe](acceptance/tinyllama_native_parallel/README.md).
+It includes explicit accelerator selection and separate pinned environments;
+asset-free example tests are not hardware qualification.
+
 For requirement-oriented project verification, see [acceptance examples](acceptance/README.md).
 The eight-group runner separates functional probes from formal quality/performance
 acceptance, preserves missing gates as BLOCKED, and uses the installed training
