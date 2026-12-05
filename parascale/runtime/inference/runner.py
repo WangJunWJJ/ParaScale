@@ -46,8 +46,9 @@ class InferenceRunner:
         Keep the first ``max_outputs`` measured outputs (0 for none, explicit
         None for unbounded collection). A synchronous ``on_output`` consumes
         every measured output before the next batch; its return value is ignored.
-        Timing covers prediction/postprocessing, excluding preparation and the
-        callback. Invalid options, model/device and callback errors propagate.
+        Prediction timing excludes preparation and the callback; measured wall
+        timing covers the complete post-warmup loop through final synchronization.
+        Invalid options, model/device and callback errors propagate.
         Retained outputs and callback arguments refer to the same objects.
         ``replay_first`` warms up on the first batch without consuming requests;
         adapters/models must not mutate input batches in this mode. The default
@@ -103,7 +104,8 @@ class InferenceRunner:
             effective_warmup_steps += 1
         if effective_warmup_steps:
             memory.synchronize_device()
-        warmup_seconds = time.perf_counter() - warmup_started
+        measured_started = time.perf_counter()
+        warmup_seconds = measured_started - warmup_started
         for batch in iterator:
             prepared = self._prepare_batch(batch)
             # Exclude asynchronous warmup and batch transfers from prediction time.
@@ -133,12 +135,18 @@ class InferenceRunner:
             elapsed_ms_total += elapsed * 1000.0
             requests += int(counts.get("requests", 1))
             measured_batches += 1
+        if measured_batches > 0:
+            memory.synchronize_device()
+        measured_wall_seconds = max(time.perf_counter() - measured_started, 0.0)
         metrics: Dict[str, Any] = self._metrics(
             elapsed_ms_total,
             requests=requests,
             images=images,
             image_text_pairs=image_text_pairs,
             tokens=tokens,
+        )
+        metrics["end_to_end_requests_per_second"] = (
+            requests / max(measured_wall_seconds, 1e-9)
         )
         if callable(output_counts):
             metrics.update(
@@ -152,6 +160,9 @@ class InferenceRunner:
                 generated_tokens=generated_tokens,
                 generated_tokens_per_second=(
                     generated_tokens / max(elapsed_ms_total / 1000, 1e-9)
+                ),
+                end_to_end_generated_tokens_per_second=(
+                    generated_tokens / max(measured_wall_seconds, 1e-9)
                 ),
                 token_scope="generated continuation including first EOS, excluding fill",
             )
@@ -177,6 +188,13 @@ class InferenceRunner:
             "timing": {
                 "setup_seconds": setup_seconds,
                 "warmup_seconds": warmup_seconds,
+                "measured_wall_seconds": measured_wall_seconds,
+                "measured_wall_scope": (
+                    "complete measured loop: iterator consumption, preparation, "
+                    "transfer, prediction, postprocess, metric counting, output "
+                    "callback and retention, through final synchronization; "
+                    "excludes setup and warmup"
+                ),
                 "warmup_policy": warmup_policy,
                 "prediction_scope": "synchronized prediction/postprocess; excludes input preparation and output callback",
             },

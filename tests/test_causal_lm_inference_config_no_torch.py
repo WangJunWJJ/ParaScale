@@ -122,7 +122,7 @@ def test_supported_optimized_policy_has_no_silent_defaults():
     assert spec.attention_policy == "math" and spec.max_input_tokens == 128
 
 
-@pytest.mark.parametrize("device", ["auto", "npu:0", "cuda:-1", "cuda:1junk"])
+@pytest.mark.parametrize("device", ["auto", "npu:-1", "npu:1junk", "cuda:-1", "cuda:1junk"])
 def test_device_is_explicit(device):
     with pytest.raises(ValueError, match="device"):
         parse(runtime={"device": device})

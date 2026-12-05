@@ -10,6 +10,7 @@ from __future__ import annotations
 import copy
 import json
 import os
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -83,14 +84,34 @@ class CausalLmInferenceModel:
         """Resolve exactly the requested device, failing instead of falling back."""
         import torch
 
+        if self.spec.device.startswith("npu"):
+            try:
+                import torch_npu  # noqa: F401
+            except ImportError as exc:
+                raise RuntimeError("NPU inference requires torch_npu") from exc
         device = torch.device(self.spec.device)
+        if device.type == "npu":
+            index = 0 if device.index is None else device.index
+            npu = getattr(torch, "npu", None)
+            if (
+                npu is None
+                or not npu.is_available()
+                or not 0 <= index < npu.device_count()
+            ):
+                raise RuntimeError(
+                    f"Requested NPU device is unavailable: {self.spec.device}"
+                )
+            npu.set_device(index)
+            return f"npu:{index}", lambda: npu
         if device.type == "cuda":
             index = 0 if device.index is None else device.index
             if not torch.cuda.is_available() or index >= torch.cuda.device_count():
                 raise RuntimeError(f"Requested CUDA device is unavailable: {device}")
             torch.cuda.set_device(index)
             return f"cuda:{index}", lambda: torch.cuda
-        return "cpu", lambda: None
+        if device.type == "cpu":
+            return "cpu", lambda: None
+        raise RuntimeError(f"Unsupported inference device: {device}")
 
     def to(self, device):
         requested, _ = self.resolve_device()
@@ -192,10 +213,15 @@ class CausalLmInferenceModel:
         model = model.eval().to(device=device, dtype=dtype)
         model.requires_grad_(False)
         fusion = None
-        if self.spec.execution == "gemlite_int8":
+        if self.spec.execution in {"gemlite_int8", "npu_int8"}:
             from parascale.quantization import prepare_quantized_inference_model
 
-            model, fusion = prepare_quantized_inference_model(model, inplace=True)
+            kwargs = (
+                {"backend": "npu_int8"} if self.spec.execution == "npu_int8" else {}
+            )
+            model, fusion = prepare_quantized_inference_model(
+                model, inplace=True, **kwargs
+            )
         self._model, self._tokenizer = model, tokenizer
         self._eos_ids = set(eos_ids)
         self._execution = {
@@ -248,7 +274,10 @@ class CausalLmInferenceModel:
         """Generate a prepared batch with normal EOS stopping and bounded output."""
         import torch
 
+        from parascale.runtime.inference.generation_health import GenerationHealth
+
         self._load()
+        health = GenerationHealth()
 
         def observe_configuration(value):
             self._execution["generation_config"] = value
@@ -258,9 +287,22 @@ class CausalLmInferenceModel:
             if self._execution["generation_config"] is None
             else None
         )
+        # The shared attention helper controls CUDA SDPA, not NPU dispatch.
+        policy_context = (
+            nullcontext(
+                {
+                    "requested": "auto",
+                    "enabled": None,
+                    "device_type": "npu",
+                    "controlled": False,
+                }
+            )
+            if self.spec.device.startswith("npu")
+            else attention_policy(self.spec.attention_policy)
+        )
         with (
             torch.inference_mode(),
-            attention_policy(self.spec.attention_policy) as policy,
+            policy_context as policy,
         ):
             sequences = generate_causal_tokens(
                 self._model.model,
@@ -271,8 +313,10 @@ class CausalLmInferenceModel:
                 eos_token_id=sorted(self._eos_ids),
                 static_cache=self.spec.cache_implementation == "static",
                 compile_static=self.spec.compile_mode != "off",
+                logits_processor=[health],
                 configuration_observer=observer,
             )
+            health.finish()
             self._execution["attention_policy"] = policy
             return generation_output(
                 sequences.cpu().tolist(),
