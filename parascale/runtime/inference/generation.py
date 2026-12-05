@@ -51,6 +51,7 @@ def generate_causal_tokens(
         raise ValueError("Compiled generation requires static cache")
     neutral = {
         "do_sample": False,
+        "min_length": 0,
         "eos_token_id": eos_token_id,
         "forced_bos_token_id": None,
         "forced_eos_token_id": None,

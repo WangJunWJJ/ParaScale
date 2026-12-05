@@ -18,7 +18,10 @@ def config_type():
 
 @pytest.mark.parametrize(
     "dp,tp,pp",
-    [(1, 1, 1), (4, 1, 1), (1, 2, 1), (1, 1, 2), (2, 2, 1), (2, 1, 2), (1, 2, 2)],
+    [
+        (1, 1, 1), (2, 1, 1), (4, 1, 1), (1, 2, 1), (1, 1, 2),
+        (2, 2, 1), (2, 1, 2), (1, 2, 2), (2, 2, 2),
+    ],
 )
 def test_supported_world_sizes(dp, tp, pp):
     config = config_type()(dp_size=dp, tp_size=tp, pp_size=pp)
@@ -45,15 +48,38 @@ def test_invalid_dimensions_rejected(field, value):
         config_type()(**{field: value})
 
 
-def test_full_three_dimensional_execution_is_not_certified():
-    with pytest.raises(ValueError, match="four"):
-        config_type()(dp_size=2, tp_size=2, pp_size=2)
+@pytest.mark.parametrize(
+    "rank,expected",
+    [
+        (0, (0, 0, 0)),
+        (1, (0, 0, 1)),
+        (2, (0, 1, 0)),
+        (3, (0, 1, 1)),
+        (4, (1, 0, 0)),
+        (5, (1, 0, 1)),
+        (6, (1, 1, 0)),
+        (7, (1, 1, 1)),
+    ],
+)
+def test_explicit_three_dimensional_rank_coordinates(rank, expected):
+    config = config_type()(dp_size=2, tp_size=2, pp_size=2)
+    assert config.coordinates(rank) == expected
 
 
-@pytest.mark.parametrize("dimensions", [{"tp_size": 4}, {"pp_size": 4}, {"dp_size": 3}])
-def test_unvalidated_topologies_are_not_advertised(dimensions):
-    with pytest.raises(ValueError, match="validated"):
-        config_type()(**dimensions)
+@pytest.mark.parametrize(
+    "dp,tp,pp",
+    [
+        (1, 4, 1), (1, 1, 4), (3, 1, 1),
+        (8, 1, 1), (1, 8, 1), (1, 1, 8),
+        (4, 2, 1), (4, 1, 2), (2, 4, 1),
+        (2, 1, 4), (1, 4, 2), (1, 2, 4),
+        (3, 2, 1), (2, 3, 1), (2, 1, 3),
+        (4, 2, 2), (2, 4, 2), (2, 2, 4), (3, 3, 3),
+    ],
+)
+def test_unsupported_topologies_are_not_admitted(dp, tp, pp):
+    with pytest.raises(ValueError):
+        config_type()(dp_size=dp, tp_size=tp, pp_size=pp)
 
 
 def test_world_size_mismatch_fails_before_collectives():
@@ -66,8 +92,9 @@ def test_rank_bounds_checked():
         config_type()(tp_size=2).coordinates(2)
 
 
-def test_global_batch_excludes_model_parallel_ranks():
-    config = config_type()(dp_size=2, tp_size=2, microbatches=4)
+@pytest.mark.parametrize("pp", [1, 2])
+def test_global_batch_excludes_model_parallel_ranks(pp):
+    config = config_type()(dp_size=2, tp_size=2, pp_size=pp, microbatches=4)
     assert config.global_batch_size(3) == 24
 
 

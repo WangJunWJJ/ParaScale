@@ -10,18 +10,23 @@ from torch import nn
 
 def calculate_scale_zero_point(min_val, max_val, config):
     """Include zero in affine ranges and produce integral, valid zero points."""
-    if not torch.isfinite(min_val).all() or not torch.isfinite(max_val).all():
-        raise ValueError("quantization ranges must be finite")
+    min_fp32, max_fp32 = min_val.float(), max_val.float()
+    if not torch.isfinite(min_fp32).all() or not torch.isfinite(max_fp32).all():
+        raise ValueError("quantization ranges must be finite in FP32")
     if (min_val > max_val).any():
         raise ValueError("minimum exceeds maximum")
-    low = torch.minimum(min_val.float(), torch.zeros_like(min_val).float())
-    high = torch.maximum(max_val.float(), torch.zeros_like(max_val).float())
+    low = torch.minimum(min_fp32, torch.zeros_like(min_fp32))
+    high = torch.maximum(max_fp32, torch.zeros_like(max_fp32))
     qmin, qmax = config.get_qmin_qmax()
     if config.scheme == "symmetric":
         scale = torch.maximum(low.abs(), high.abs()) / qmax
         zp = torch.zeros_like(scale, dtype=torch.int32)
     else:
-        scale = (high - low) / (qmax - qmin)
+        span = high - low
+        width = qmax - qmin
+        # Preserve ordinary arithmetic exactly; divide first only for spans
+        # that overflow FP32, selecting on-device without another host check.
+        scale = torch.where(torch.isfinite(span), span / width, high / width - low / width)
         scale = scale.clamp_min(torch.finfo(torch.float32).eps)
         zp = (qmin - torch.round(low / scale)).clamp(qmin, qmax).int()
     scale = scale.clamp_min(torch.finfo(torch.float32).eps)

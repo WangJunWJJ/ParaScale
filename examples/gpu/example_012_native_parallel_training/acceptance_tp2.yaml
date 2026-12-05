@@ -1,0 +1,45 @@
+# Real TinyLlama acceptance: two updates, held-out evaluation, rank resume.
+parascale:
+  training_backend: native_parallel
+  precision: fp32
+  data_parallel_size: 1
+  tensor_parallel_size: 2
+  pipeline_parallel_size: 1
+  pipeline_schedule: gpipe
+  ddp_comm_hook: none
+  checkpoint_format: rank
+  checkpoint_save_path: /data/checkpoints/tinyllama-acceptance-cuda-tp2
+  checkpoint_save_interval: 2
+  checkpoint_keep_last: 2
+  metrics_history_limit: 2
+training:
+  workload: causal_lm
+  max_steps: 2
+  batch_size: 1
+  gradient_accumulation_steps: 4
+  seed: 42
+model:
+  pretrained_model_name_or_path: /models/tinyllama
+  attention_backend: sdpa
+data:
+  type: token_corpus
+  path: /data/wikitext-train-tokens
+  sequence_length: 128
+  seed: 42
+  shuffle: false
+  repeat: false
+  num_workers: 0
+evaluation:
+  data_path: /data/wikitext-validation-tokens
+  max_batches: 2
+optimizer:
+  type: adamw
+  lr: 0.00001
+  betas: [0.9, 0.999]
+  eps: 0.00000001
+  weight_decay: 0.01
+runtime:
+  device: cuda
+  accelerator: cuda
+  run_dir: /data/runs/tinyllama-acceptance-cuda-tp2
+  distributed_timeout_seconds: 300

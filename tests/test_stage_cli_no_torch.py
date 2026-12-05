@@ -242,7 +242,7 @@ assert "torch" not in sys.modules
     "section,options",
     [
         ("runtime", {"device": "auto", "accelerator": "cpu"}),
-        ("runtime", {"accelerator": "npu"}),
+        ("runtime", {"device": "cuda", "accelerator": "npu"}),
         ("launch", {"nnodes": 2}),
         ("distributed", {"nproc_per_node": 2}),
         ("training", {"checkpoint_dir": "ignored"}),
@@ -258,3 +258,19 @@ def test_plan_and_dry_run_reject_ignored_requests(section, options):
     for builder in (build_plan_payload, build_train_dry_run_payload):
         with pytest.raises(ValueError):
             builder(data)
+
+
+def test_npu_eight_rank_dry_run_and_plan():
+    from parascale.commands.plan import build_plan_payload
+    from parascale.commands.run import build_train_dry_run_payload
+
+    data = settings()
+    data["runtime"] = {"accelerator": "npu"}
+    data["parascale"]["parallel"]["tensor_parallel_size"] = 2
+    dry_run = build_train_dry_run_payload(data)
+    plan = build_plan_payload(data)["native_stage_plan"]
+    for payload in (dry_run, plan):
+        assert payload["accelerator"] == "npu"
+        assert payload["world_size"] == 8
+        assert payload["checkpoint_format"] == "rank"
+    assert "--nproc-per-node=8" in dry_run["next_step"]

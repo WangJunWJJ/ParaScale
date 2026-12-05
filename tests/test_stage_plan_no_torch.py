@@ -196,7 +196,6 @@ def test_strict_timeout(bad):
     [
         ("training", "workload", "tiny"),
         ("runtime", "device", "cpu"),
-        ("runtime", "device", "npu"),
         ("model", "activation_checkpointing", True),
         ("model", "pretrained_model_name_or_path", 42),
         ("model", "pretrained_model_name_or_path", "https://example.com/model"),
@@ -243,12 +242,13 @@ def test_aliases_and_specs():
     assert plan.to_dict()["global_batch_size"] == 12
 
 
-def test_torch_import_is_blocked_in_fresh_process():
+@pytest.mark.parametrize("accelerator", ["auto", "cuda", "npu"])
+def test_torch_import_is_blocked_in_fresh_process(accelerator):
     script = """
 import importlib.abc, json, sys
 class BlockTorch(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):
-        if fullname == "torch" or fullname.startswith("torch."):
+        if fullname == "torch_npu" or fullname == "torch" or fullname.startswith("torch."):
             raise AssertionError("Torch import attempted")
 sys.meta_path.insert(0, BlockTorch())
 from parascale.runtime.stage_plan import build_stage_training_plan
@@ -256,8 +256,10 @@ plan = build_stage_training_plan(json.loads(sys.argv[1]))
 json.dumps(plan.to_dict())
 assert "torch" not in sys.modules
 """
+    data = settings()
+    data["runtime"] = {"accelerator": accelerator}
     result = subprocess.run(
-        [sys.executable, "-c", script, json.dumps(settings())],
+        [sys.executable, "-c", script, json.dumps(data)],
         capture_output=True,
         text=True,
     )
@@ -400,7 +402,7 @@ def test_workload_batch_size_controls_global_batch():
     assert build(plan.config_data).to_dict() == plan.to_dict()
 
 
-@pytest.mark.parametrize("accelerator", ["cpu", "npu", "gpu", "mps", None, True])
+@pytest.mark.parametrize("accelerator", ["cpu", "gpu", "mps", None, True])
 def test_reject_unsupported_accelerator(accelerator):
     data = settings()
     data["runtime"] = {"device": "auto", "accelerator": accelerator}
@@ -413,6 +415,63 @@ def test_supported_accelerators(accelerator):
     data = settings()
     data["runtime"] = {"accelerator": accelerator}
     assert build(data).config_data["runtime"]["accelerator"] == accelerator
+
+
+@pytest.mark.parametrize(
+    "runtime",
+    [
+        {"device": "npu"},
+        {"accelerator": "npu"},
+        {"device": "auto", "accelerator": "npu"},
+    ],
+)
+def test_npu_plan_eight_rank_exact_topology_roundtrip(runtime):
+    data = settings()
+    data["runtime"] = runtime
+    data["parascale"]["training"] = {"precision": "fp32"}
+    data["parascale"]["parallel"] = dict(
+        data_parallel_size=2, tensor_parallel_size=2, pipeline_parallel_size=2
+    )
+    plan = build(data)
+    assert plan.accelerator == "npu"
+    assert plan.topology.world_size == 8
+    assert plan.to_dict()["accelerator"] == "npu"
+    assert build(plan.config_data).to_dict() == plan.to_dict()
+
+
+@pytest.mark.parametrize("device,accelerator", [("cuda", "npu"), ("npu", "cuda")])
+def test_conflicting_device_aliases(device, accelerator):
+    data = settings()
+    data["runtime"] = dict(device=device, accelerator=accelerator)
+    with pytest.raises(ValueError, match="conflict"):
+        build(data)
+
+
+@pytest.mark.parametrize(
+    "key,value",
+    [
+        ("precision", "bf16"),
+        ("precision", "fp16"),
+        ("checkpoint_format", "dcp"),
+        ("ddp_comm_hook", "bf16_compress"),
+    ],
+)
+def test_npu_rejects_unqualified_options_before_assets(key, value):
+    data = settings()
+    data["runtime"] = {"device": "npu"}
+    data["parascale"]["parallel"] = {"data_parallel_size": 2}
+    if key == "checkpoint_format":
+        data["training"][key] = value
+    elif key == "precision":
+        data["parascale"]["training"] = {key: value}
+    else:
+        data["parascale"]["backend"][key] = value
+    with pytest.raises(ValueError, match="fp16|FP32|rank|bf16_compress"):
+        build(data)
+
+
+def test_auto_still_selects_cuda():
+    assert build(settings()).accelerator == "cuda"
 
 
 @pytest.mark.parametrize("section", ["launch", "distributed"])

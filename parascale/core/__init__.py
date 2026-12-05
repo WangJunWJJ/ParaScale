@@ -5,28 +5,33 @@
 
 """Core runtime abstractions shared by ParaScale training and inference."""
 
-from .cluster import ClusterTopology, DeviceSpec, NodeSpec
-from .device import (
-    AscendDeviceBackend,
-    CpuDeviceBackend,
-    DeviceBackend,
-    NvidiaDeviceBackend,
-)
-from .distributed import (
-    CollectiveBackend,
-    MockCollectiveBackend,
-    TorchDistributedCollectiveBackend,
-)
+from importlib import import_module as _import_module
 
-__all__ = [
-    "DeviceBackend",
-    "CpuDeviceBackend",
-    "NvidiaDeviceBackend",
-    "AscendDeviceBackend",
-    "CollectiveBackend",
-    "MockCollectiveBackend",
-    "TorchDistributedCollectiveBackend",
-    "DeviceSpec",
-    "NodeSpec",
-    "ClusterTopology",
-]
+_EXPORTS = {
+    "DeviceBackend": ".device",
+    "CpuDeviceBackend": ".device",
+    "NvidiaDeviceBackend": ".device",
+    "AscendDeviceBackend": ".device",
+    "CollectiveBackend": ".distributed",
+    "MockCollectiveBackend": ".distributed",
+    "TorchDistributedCollectiveBackend": ".distributed",
+    "DeviceSpec": ".cluster",
+    "NodeSpec": ".cluster",
+    "ClusterTopology": ".cluster",
+}
+
+__all__ = list(_EXPORTS)
+
+
+def __getattr__(name: str):
+    try:
+        module_name = _EXPORTS[name]
+    except KeyError:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}") from None
+    value = getattr(_import_module(module_name, __name__), name)
+    globals()[name] = value
+    return value
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))

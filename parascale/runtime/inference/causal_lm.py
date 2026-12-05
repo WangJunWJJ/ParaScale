@@ -95,9 +95,9 @@ def run_causal_lm_inference(model, batches):
     """
     started = time.perf_counter()
     spec = model.spec
-    output, partial = _output_paths(spec)
     written = 0
     try:
+        output, partial = _output_paths(spec)
         device, memory = model.resolve_device()
         with ExitStack() as stack:
             stream = None
@@ -145,7 +145,7 @@ def run_causal_lm_inference(model, batches):
         "dry_run": False,
         "mock": False,
         "synthetic": False,
-        "runtime_status": "real_local" if device.startswith("cuda") else "local_cpu",
+        "runtime_status": "local_cpu" if device == "cpu" else "real_local",
         "capability_level": "local_causal_lm_generation",
         "workload": "causal_lm",
         **payload,

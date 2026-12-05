@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-# @Time : 2026/11/22 下午9:00
+# @Time : 2026/12/01 上午9:00
 # @Author : Wang Jun
 # @Email: wj_xd@foxmail.com
 
@@ -13,6 +13,8 @@ from typing import Any
 
 import torch
 import torch.distributed as dist
+
+from parascale.parallel.platform import collective_metric_dtype, synchronize
 
 from .coordination import coordinated_call
 
@@ -35,8 +37,7 @@ class StageUpdateLoop:
         self.save_checkpoint = save_checkpoint
 
     def _sync(self) -> None:
-        if self.device.type == "cuda":
-            torch.cuda.synchronize(self.device)
+        synchronize(self.device)
 
     def _window(self, iterator: Any) -> tuple[Any, Any]:
         batches = []
@@ -73,7 +74,8 @@ class StageUpdateLoop:
     def _max_times(self, values: list[float]) -> list[float]:
         if not dist.is_available() or not dist.is_initialized():
             return values
-        timings = torch.tensor(values, dtype=torch.float64, device=self.device)
+        dtype = collective_metric_dtype(self.device)
+        timings = torch.tensor(values, dtype=dtype, device=self.device)
         dist.all_reduce(timings, op=dist.ReduceOp.MAX)
         return timings.cpu().tolist()
 

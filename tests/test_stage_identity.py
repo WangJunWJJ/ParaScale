@@ -49,6 +49,21 @@ def build(*args):
     return build_stage_checkpoint_context(*args)
 
 
+def test_npu_identity_binds_extension_without_changing_cuda_fields(inputs, monkeypatch):
+    import sys
+
+    plan = inputs[2]
+    plan.accelerator = "cuda"
+    assert "accelerator" not in build(*inputs)["execution"]
+    plan.accelerator = "npu"
+    monkeypatch.setitem(
+        sys.modules, "torch_npu", SimpleNamespace(__version__="2.7.test")
+    )
+    execution = build(*inputs)["execution"]
+    assert execution["accelerator"] == "npu"
+    assert execution["torch_npu"] == "2.7.test"
+
+
 def test_effective_ddp_policy_and_implementation_bind_context(inputs):
     original = build(*inputs)
     assert original["execution"]["ddp_comm_hook"] == "none"
@@ -272,6 +287,7 @@ def test_implementation_change_invalidates_context(inputs, monkeypatch):
     [
         "workloads/causal_lm_model.py",
         "workloads/causal_lm_assets.py",
+        "core/files.py",
         "data/text/__init__.py",
         "data/text/artifact.py",
         "data/text/batches.py",

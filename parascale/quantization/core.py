@@ -11,11 +11,11 @@ import tempfile
 import torch
 from torch import nn
 
+from parascale.core.model_signature import signature
 from parascale.core.model_transform import (
     validate_artifact,
     validate_copy,
     validate_replacement,
-    validate_serialization_hooks,
 )
 
 from .base import QuantizationConfig
@@ -30,93 +30,6 @@ from .utils import quantize_tensor
 
 _FAKE = (FakeQuantizedLinear, FakeQuantizedConv2d)
 _QUANT = (QuantizedLinear, QuantizedConv2d)
-
-_VOLATILE_CONFIG_FIELDS = {
-    "_name_or_path",
-    "name_or_path",
-    "_commit_hash",
-    "transformers_version",
-    "torch_dtype",
-    "dtype",
-    "device",
-    "device_map",
-    "_attn_implementation",
-    "_attn_implementation_internal",
-    "_attn_implementation_autoset",
-    "_from_model_config",
-}
-
-
-def _normalize_semantics(value):
-    """Produce checkpoint-safe config values, excluding deployment metadata."""
-    if isinstance(value, dict):
-        return {
-            str(key): _normalize_semantics(item)
-            for key, item in value.items()
-            if key not in _VOLATILE_CONFIG_FIELDS
-        }
-    if isinstance(value, (tuple, list)):
-        return [_normalize_semantics(item) for item in value]
-    if value is None or isinstance(value, (str, int, float, bool)):
-        return value
-    if isinstance(value, (torch.dtype, torch.device)):
-        return str(value)
-    raise ValueError(
-        f"unsupported inference configuration value: {type(value).__name__}"
-    )
-
-
-def signature(model):
-    """Describe topology, shapes, PyTorch constants, and normalized HF configs.
-
-    Arbitrary custom forward behavior cannot be inferred from a state dictionary.
-    Models exposing a config.to_dict() include that semantic contract as well.
-    """
-    validate_serialization_hooks(model)
-    modules = []
-    for name, module in model.named_modules():
-        entry = {
-            "name": name,
-            "type": type(module).__module__ + "." + type(module).__qualname__,
-        }
-        attributes = set(getattr(module, "__constants__", ()))
-        attributes.update(
-            attr
-            for attr in (
-                "eps",
-                "variance_epsilon",
-                "stride",
-                "padding",
-                "dilation",
-                "groups",
-                "padding_mode",
-                "kernel_size",
-                "ceil_mode",
-                "count_include_pad",
-                "divisor_override",
-                "output_size",
-                "normalized_shape",
-                "num_groups",
-            )
-            if hasattr(module, attr)
-        )
-        entry["semantics"] = {
-            attr: _normalize_semantics(getattr(module, attr))
-            for attr in sorted(attributes)
-            if hasattr(module, attr)
-            and not isinstance(getattr(module, attr), (torch.Tensor, nn.Module))
-        }
-        config = getattr(module, "config", None)
-        if callable(getattr(config, "to_dict", None)):
-            entry["config"] = _normalize_semantics(config.to_dict())
-        modules.append(entry)
-    return {
-        "modules": modules,
-        "state": {
-            name: list(value.shape) for name, value in model.state_dict().items()
-        },
-    }
-
 
 def replace(model, name, replacement):
     if not name:
@@ -324,6 +237,56 @@ def export_checkpoint(
             os.unlink(temporary)
 
 
+def _validate_shared_storage(model, state, replaced_paths=()):
+    """Check overlapping destination state on scratch storage before model copying."""
+    if not isinstance(state, dict):
+        raise ValueError("checkpoint state keys mismatch")
+    groups = {}
+    for name, target in model.state_dict().items():
+        # Replacement creates fresh state (including cloned biases), so these
+        # template aliases do not constrain the eventual load destinations.
+        if any(not path or name.startswith(path + ".") for path in replaced_paths):
+            continue
+        if name not in state or not target.numel() or target.layout != torch.strided:
+            continue
+        storage = target.untyped_storage()
+        groups.setdefault(storage, []).append((name, target))
+    for members in groups.values():
+        if len(members) < 2:
+            continue
+        for name, target in members:
+            value = state[name]
+            if not isinstance(value, torch.Tensor) or value.shape != target.shape:
+                raise ValueError(f"checkpoint tensor shape mismatch: {name}")
+            if value.dtype != target.dtype:
+                raise ValueError(f"checkpoint tensor dtype mismatch: {name}")
+        first_name, first = members[0]
+        if all(
+            target.dtype == first.dtype
+            and target.shape == first.shape
+            and target.stride() == first.stride()
+            and target.storage_offset() == first.storage_offset()
+            for _, target in members
+        ):
+            for name, _ in members[1:]:
+                if not torch.equal(state[name], state[first_name]):
+                    raise ValueError(f"checkpoint conflicts with shared destination storage: {name}")
+            continue
+        # Recreate offsets/strides (including mixed-dtype views) on CPU, never
+        # touching the template. Conflicting writes cannot satisfy every view.
+        scratch = torch.empty(first.untyped_storage().nbytes(), dtype=torch.uint8, device="cpu")
+        views = []
+        for name, target in members:
+            view = torch.empty(0, dtype=target.dtype, device="cpu").set_(
+                scratch.untyped_storage(), target.storage_offset(), target.shape, target.stride()
+            )
+            view.copy_(state[name])
+            views.append((name, view))
+        for name, view in views:
+            if not torch.equal(view, state[name]):
+                raise ValueError(f"checkpoint conflicts with shared destination storage: {name}")
+
+
 def load_checkpoint(path, model):
     if model is None:
         raise ValueError("a float model template is required")
@@ -351,6 +314,9 @@ def load_checkpoint(path, model):
     selected = selected_layers(model, config)
     if checkpoint["selected_modules"] != [name for name, _ in selected]:
         raise ValueError("checkpoint selection manifest mismatch")
+    _validate_shared_storage(
+        model, checkpoint["model_state_dict"], [name for name, _ in selected]
+    )
     result = copy.deepcopy(model)
     for name, _ in selected:
         layer = result.get_submodule(name) if name else result

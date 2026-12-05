@@ -14,8 +14,10 @@ from dataclasses import dataclass
 class DistributedParallelConfig:
     """A DP x PP x TP rank grid, with TP ranks adjacent.
 
-    This API is separate from the data-parallel workload CLI. Only single-node
-    CUDA execution using at most four ranks is admitted until broader validation.
+    This API is separate from the data-parallel workload CLI. It admits bounded
+    single-node layouts, including the explicit eight-rank (DP, TP, PP)=(2, 2, 2)
+    grid. Admission describes topology arithmetic, not GPU/NPU hardware
+    validation; execution support is qualified separately by the platform layer.
     The caller partitions stages and supplies the model-specific TP plan.
     """
 
@@ -39,10 +41,6 @@ class DistributedParallelConfig:
             self.pp_size == 1 or self.microbatches < self.pp_size
         ):
             raise ValueError("1f1b requires PP and microbatches >= pp_size")
-        if self.world_size > 4:
-            raise ValueError(
-                "Execution is limited to four GPUs; full 3D is unvalidated"
-            )
         if (self.dp_size, self.tp_size, self.pp_size) not in {
             (1, 1, 1),
             (2, 1, 1),
@@ -52,9 +50,10 @@ class DistributedParallelConfig:
             (2, 2, 1),
             (2, 1, 2),
             (1, 2, 2),
+            (2, 2, 2),
         }:
             raise ValueError(
-                "This topology is outside the validated one/two/four-GPU matrix"
+                "This topology is outside the admitted single-node rank matrix"
             )
 
     @property

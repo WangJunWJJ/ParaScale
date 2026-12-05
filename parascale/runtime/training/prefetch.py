@@ -3,20 +3,24 @@
 # @Author : Wang Jun
 # @Email: wj_xd@foxmail.com
 
-"""CUDA stream prefetch controller."""
+"""Accelerator stream prefetch with explicit producer/consumer ownership."""
 
 from __future__ import annotations
 
 import time
 from typing import Any, Iterator
 
-from parascale.runtime.backends.devices import move_batch_to_device
+from parascale.runtime.backends.devices import (
+    move_batch_to_device,
+    npu_is_available,
+    resolve_torch_device,
+)
 
 
-class CudaStreamPrefetchIterator:
+class DeviceStreamPrefetchIterator:
     """Deliver batches on the caller's current stream with allocator protection.
 
-    CUDA inputs must be ready on their device's current stream when yielded.
+    Accelerator inputs must be ready on their device's current stream when yielded.
     Consumers using another stream after next() must arrange their own handoff.
     Storage protection does not permit concurrent in-place mutation by the source.
     """
@@ -25,24 +29,28 @@ class CudaStreamPrefetchIterator:
         self.torch = torch
         self.source = source
         self.device = device
-        self.stream = torch.cuda.Stream(device=device)
+        self.device_type = str(device).split(":", 1)[0]
+        if self.device_type not in {"cuda", "npu"}:
+            raise ValueError("Stream prefetch requires a CUDA or NPU device")
+        self.accelerator = getattr(torch, self.device_type)
+        self.stream = self.accelerator.Stream(device=device)
         self.next_batch: Any = None
         self.next_ready = False
         self.next_h2d_ms = 0.0
         self._preload()
 
-    def __iter__(self) -> "CudaStreamPrefetchIterator":
+    def __iter__(self) -> "DeviceStreamPrefetchIterator":
         return self
 
     def __next__(self) -> Any:
         if not self.next_ready:
             raise StopIteration
         wait_start = time.perf_counter()
-        consumer = self.torch.cuda.current_stream(self.device)
+        consumer = self.accelerator.current_stream(self.device)
         consumer.wait_stream(self.stream)
         wait_ms = (time.perf_counter() - wait_start) * 1000.0
         batch = self.next_batch
-        for tensor in self._cuda_tensors(batch):
+        for tensor in self._device_tensors(batch):
             tensor.record_stream(consumer)
         h2d_ms = self.next_h2d_ms
         self._record_prefetch_profile(batch, h2d_ms=h2d_ms, wait_ms=wait_ms)
@@ -59,14 +67,14 @@ class CudaStreamPrefetchIterator:
             return
         start = time.perf_counter()
         devices = set()
-        for tensor in self._cuda_tensors(batch):
+        for tensor in self._device_tensors(batch):
             device = str(tensor.device)
             if device not in devices:
-                self.stream.wait_stream(self.torch.cuda.current_stream(tensor.device))
+                self.stream.wait_stream(self.accelerator.current_stream(tensor.device))
                 devices.add(device)
             # Keep source storage live through asynchronous copies, including errors.
             tensor.record_stream(self.stream)
-        with self.torch.cuda.stream(self.stream):
+        with self.accelerator.stream(self.stream):
             self.next_batch = self._move_to_device(batch)
         self.next_h2d_ms = (time.perf_counter() - start) * 1000.0
         self.next_ready = True
@@ -74,8 +82,7 @@ class CudaStreamPrefetchIterator:
     def _move_to_device(self, value: Any) -> Any:
         return move_batch_to_device(value, str(self.device))
 
-    @staticmethod
-    def _cuda_tensors(batch: Any) -> Iterator[Any]:
+    def _device_tensors(self, batch: Any) -> Iterator[Any]:
         pending = [batch]
         seen = set()
         while pending:
@@ -88,19 +95,25 @@ class CudaStreamPrefetchIterator:
                 pending.extend(value.values())
             elif isinstance(value, (list, tuple)):
                 pending.extend(value)
-            elif getattr(value, "is_cuda", False):
+            elif getattr(value, f"is_{self.device_type}", False):
                 yield value
 
-    @staticmethod
-    def _record_prefetch_profile(batch: Any, *, h2d_ms: float, wait_ms: float) -> None:
+    def _record_prefetch_profile(self, batch: Any, *, h2d_ms: float, wait_ms: float) -> None:
         if not isinstance(batch, dict):
             return
         profile = batch.get("pipeline_profile")
         if not isinstance(profile, dict):
             profile = {}
             batch["pipeline_profile"] = profile
-        profile["cuda_prefetch_h2d_ms"] = max(0.0, float(h2d_ms))
-        profile["cuda_prefetch_wait_ms"] = max(0.0, float(wait_ms))
+        # Host enqueue overhead, not synchronized device transfer duration.
+        profile["device_prefetch_h2d_ms"] = max(0.0, float(h2d_ms))
+        profile["device_prefetch_wait_ms"] = max(0.0, float(wait_ms))
+        if self.device_type == "cuda":
+            profile["cuda_prefetch_h2d_ms"] = profile["device_prefetch_h2d_ms"]
+            profile["cuda_prefetch_wait_ms"] = profile["device_prefetch_wait_ms"]
+
+
+CudaStreamPrefetchIterator = DeviceStreamPrefetchIterator
 
 
 def maybe_cuda_prefetch_iterator(
@@ -132,23 +145,27 @@ def maybe_device_prefetch_iterator(
         import torch
     except Exception:
         return iterator
-    cuda = getattr(torch, "cuda", None)
-    if cuda is None or not cuda.is_available():
-        return iterator
     configured = getattr(config, "prefetch_device", None) or getattr(
         config, "cuda_prefetch_device", None
     )
-    if configured:
-        device = torch.device(str(configured))
-    elif local_rank >= 0:
-        device = torch.device(f"cuda:{local_rank}")
-    else:
-        device = torch.device("cuda")
-    return CudaStreamPrefetchIterator(torch, iterator, device)
+    if configured and str(configured).split(":", 1)[0] == "npu":
+        if not npu_is_available(torch):
+            return iterator
+    device = resolve_torch_device(
+        torch, local_rank=max(0, local_rank), requested_device=configured,
+    )
+    device_type = str(device).split(":", 1)[0]
+    accelerator = getattr(torch, device_type, None)
+    if device_type == "cpu" or accelerator is None or not accelerator.is_available():
+        return iterator
+    if local_rank < 0 and not configured:
+        device = torch.device(device_type)
+    return DeviceStreamPrefetchIterator(torch, iterator, device)
 
 
 __all__ = [
     "CudaStreamPrefetchIterator",
+    "DeviceStreamPrefetchIterator",
     "maybe_cuda_prefetch_iterator",
     "maybe_device_prefetch_iterator",
 ]

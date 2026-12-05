@@ -16,6 +16,7 @@ from parascale.runtime.inference.postprocess import (
     DetectionPostprocessConfig,
     DetectionPostprocessor,
 )
+from parascale.workloads.yolo_postprocess import postprocess_yolo_prediction
 
 
 def build_inference_components(
@@ -274,8 +275,8 @@ class UltralyticsYoloWorldInferenceModel:
             raise RuntimeError("Ultralytics model does not expose a raw model module.")
         with torch.no_grad():
             prediction = model(images)
-        result = DetectionPostprocessor(self.postprocess_config).from_yolo_prediction(
-            prediction
+        result = postprocess_yolo_prediction(
+            prediction, DetectionPostprocessor(self.postprocess_config), layout="BCN"
         )
         result["postprocess"]["path"] = "parascale"
         return result

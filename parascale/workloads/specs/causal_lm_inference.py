@@ -40,9 +40,9 @@ class CausalLmInferenceSpec:
             if not isinstance(value, str) or not value.strip():
                 raise ValueError(f"{name} must be a nonempty local path")
         if not isinstance(self.device, str) or not re.fullmatch(
-            r"cpu|cuda(?::\d+)?", self.device
+            r"cpu|(?:cuda|npu)(?::\d+)?", self.device
         ):
-            raise ValueError("device must be cpu or cuda[:index]")
+            raise ValueError("device must be cpu, cuda[:index] or npu[:index]")
         for name in (
             "batch_size",
             "max_line_bytes",
@@ -59,7 +59,7 @@ class CausalLmInferenceSpec:
             if type(value) is not int or value < minimum:
                 raise ValueError(f"{name} must be an integer >= {minimum}")
         for name, allowed in (
-            ("execution", {"float", "reference", "gemlite_int8"}),
+            ("execution", {"float", "reference", "gemlite_int8", "npu_int8"}),
             ("precision", {"fp32", "bf16", "fp16"}),
             ("attention_policy", {"auto", "math"}),
             ("cache_implementation", {"dynamic", "static"}),
@@ -70,14 +70,29 @@ class CausalLmInferenceSpec:
                 raise ValueError(f"Unsupported {name}: {value!r}")
         if (self.execution == "float") != (self.artifact_path is None):
             raise ValueError(
-                "artifact_path is required only for reference/gemlite_int8 execution"
+                "artifact_path is required only for reference/gemlite_int8/npu_int8 execution"
             )
+        if self.execution == "npu_int8" and (
+            not self.device.startswith("npu") or self.precision != "bf16"
+        ):
+            raise ValueError("npu_int8 requires NPU BF16 precision")
+        if self.device.startswith("npu"):
+            if self.compile_mode != "off":
+                raise ValueError(
+                    "NPU compilation is not qualified; use compile_mode=off"
+                )
+            if self.cache_implementation != "dynamic":
+                raise ValueError("NPU static cache is not qualified; use dynamic cache")
+            if self.attention_policy != "auto":
+                raise ValueError(
+                    "NPU attention control is not qualified; use attention_policy=auto"
+                )
         if self.device == "cpu" and self.precision != "fp32":
             raise ValueError("CPU generation requires precision=fp32")
         if self.precision == "fp16" and self.execution != "float":
             raise ValueError("FP16 generation currently requires execution=float")
         if self.execution == "gemlite_int8" and (
-            self.device == "cpu" or self.precision != "bf16"
+            not self.device.startswith("cuda") or self.precision != "bf16"
         ):
             raise ValueError("gemlite_int8 requires CUDA BF16 precision")
         if self.compile_mode != "off" and self.cache_implementation != "static":
@@ -107,9 +122,15 @@ class CausalLmInferenceSpec:
         if unknown:
             raise ValueError(f"Unknown causal_lm inference options: {sorted(unknown)}")
         accelerator = runtime.get("accelerator", "cuda")
-        if not isinstance(accelerator, str) or accelerator not in {"cpu", "cuda"}:
-            raise ValueError("causal_lm runtime.accelerator must be cpu or cuda")
-        device = runtime.get("device", "cpu" if accelerator == "cpu" else "cuda:0")
+        if not isinstance(accelerator, str) or accelerator not in {
+            "cpu",
+            "cuda",
+            "npu",
+        }:
+            raise ValueError("causal_lm runtime.accelerator must be cpu, cuda or npu")
+        device = runtime.get(
+            "device", "cpu" if accelerator == "cpu" else f"{accelerator}:0"
+        )
         if "accelerator" in runtime and not str(device).startswith(accelerator):
             raise ValueError("runtime device and accelerator disagree")
         return cls(

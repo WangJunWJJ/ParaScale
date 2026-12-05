@@ -6,6 +6,8 @@
 """Forward-only stage evaluation must not change the training trajectory."""
 
 import copy
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -14,6 +16,31 @@ from parascale.parallel.execution import DistributedTrainer
 from parascale.parallel.loss import CausalLMLoss
 
 torch = pytest.importorskip("torch")
+
+
+@pytest.mark.parametrize("accelerator", ["cuda", "npu"])
+@pytest.mark.parametrize("backward", [False, True])
+def test_metric_reduction_uses_hccl_supported_dtype(monkeypatch, accelerator, backward):
+    trainer = make_trainer()
+    trainer._config = DistributedParallelConfig(dp_size=2, tp_size=2, microbatches=2)
+    trainer.device = SimpleNamespace(type=accelerator)
+    trainer.mesh = {"dp": Mock()}
+    trainer.schedule = Mock()
+    allocated = []
+    zeros = torch.zeros
+
+    def device_zeros(*args, device, dtype):
+        assert device is trainer.device
+        allocated.append(dtype)
+        return zeros(*args, dtype=dtype)
+
+    monkeypatch.setattr(torch, "zeros", device_zeros)
+    reduction = Mock()
+    monkeypatch.setattr(torch.distributed, "all_reduce", reduction)
+    trainer._execute_step(None, None, return_outputs=False, backward=backward)
+    expected = torch.float32 if backward or accelerator == "npu" else torch.float64
+    assert allocated == [expected]
+    assert reduction.call_args.args[0].dtype == expected
 
 
 def make_trainer(precision="fp32"):

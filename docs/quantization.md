@@ -268,6 +268,91 @@ exit code and write a failure report. There is no universal accuracy regression
 threshold: compare held-out quality against your own acceptance criteria.
 Passing a roundtrip does not prove model quality or acceleration.
 
+## Native Ascend INT8 Execution
+
+The explicit `npu_int8` inference backend consumes canonical ParaScale INT8
+PTQ/QAT artifacts on Ascend 910B. Its qualified runtime contract is Torch
+2.7.1 and torch-npu 2.7.1.post4; validation used CANN 9.0 and Transformers
+4.51.3. Other runtime versions fail explicitly rather than silently falling
+back. This is W8A16 weight-only execution, not INT8 activation quantization.
+
+Export the canonical artifact before converting the loaded model to BF16.
+After loading it with `load_quantized_model`, move the reference model to
+`npu:0` and BF16, then call
+`prepare_quantized_inference_model(model, backend="npu_int8")`.
+The adapter uses `npu_weight_quant_batchmatmul` without reconstructing a dense
+floating weight in each forward. Canonical FP32 scales and integer codes are
+preserved; runtime scales are rounded to BF16 and reported as such. Persist
+the canonical artifact, not the prepared runtime module.
+
+The public causal-LM inference entry point selects the same backend:
+
+```json
+{
+  "schema_version": 1,
+  "model": {"pretrained_model_name_or_path": "/data/model-assets"},
+  "data": {"type": "prompts_jsonl", "path": "/data/prompts.jsonl"},
+  "runtime": {"device": "npu:0", "run_dir": "/results/int8-new-run"},
+  "inference": {
+    "workload": "causal_lm",
+    "execution": "npu_int8",
+    "artifact_path": "/data/quantized.pt",
+    "precision": "bf16",
+    "batch_size": 4,
+    "max_input_tokens": 128,
+    "max_new_tokens": 32,
+    "warmup_steps": 1,
+    "attention_policy": "auto",
+    "cache_implementation": "dynamic",
+    "compile_mode": "off"
+  }
+}
+```
+
+Use `python -m parascale.cli infer --config CONFIG --output SUMMARY` with a
+new output location. The asset directory must have the original compatible
+model configuration and tokenizer. NPU INT8 requires symmetric per-channel
+8-bit weights, BF16 activations, one device and eval mode. Static cache,
+compiled NPU generation and CUDA GemLite execution on NPU are rejected.
+NPU QAT uses a device-local fake-quantization STE; CPU/CUDA retain their
+existing implementation. Existing single-process FP32 QAT restrictions remain.
+
+The shared `TrainEngine` validates each normalized backward loss before AMP
+scaling or backward execution, including accumulated microbatches. A nonfinite
+loss aborts the engine before optimizer/scheduler updates or checkpoint
+publication. Discard partial gradients and restart with a new engine from a
+successful checkpoint; do not call the optimizer directly after rejection.
+Finite forward loss with AMP gradient overflow retains the scaler's skip policy.
+This loss check is not a general gradient-finiteness guarantee.
+
+Native DDP, FSDP, DeepSpeed and native ZeRO-1 exchange a scalar health flag on
+their default training group before rejecting a loss. All participating ranks
+must reach this boundary in the same order; forward exceptions, lost processes,
+arbitrary subgroups and externally managed custom steps are not covered by this
+guard. Include its synchronization cost in matched performance measurements.
+
+The public causal-LM inference path checks raw logits for NaN/Inf without
+changing greedy scores. It accumulates a device-side status and reads it once
+after each generation call. Invalid batches raise before publishing their
+output; this is deferred validation, not early termination. Custom diagnostic
+logits processors that intentionally mask scores are outside this contract.
+Include this check in matched performance comparisons; it has measurable
+overhead and is not a guarantee of output quality.
+
+Compare `metrics.end_to_end_generated_tokens_per_second` and
+`timing.measured_wall_seconds` for warm end-to-end generation. These include
+input preparation, transfer, output processing and callbacks, but exclude
+model setup and warmup. The older `generated_tokens_per_second` measures
+prediction/postprocess only; do not mix the two timing scopes.
+
+**Performance qualification is pending.** Native-kernel execution and a valid
+export/reload do not guarantee acceleration. The current TinyLlama W8A16 eager
+generation diagnostic was slower than matched BF16 despite lower allocated
+memory. Short PTQ/QAT quality checks are tuning evidence, not final held-out
+quality or a production acceptance result. The bounded validation harness is
+`tests/benchmarks/scripts/validate_npu_compression.py`; its reports explicitly
+keep final quality and speed acceptance false until independently established.
+
 ## Verified snapshot (2026-11-13)
 
 - Local no-PyTorch suite: 319 passed, 3 dependency skips. Local CPU quantization

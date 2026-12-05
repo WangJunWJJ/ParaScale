@@ -14,8 +14,10 @@ from typing import Any
 import torch
 import torch.distributed as dist
 
+from parascale.parallel.platform import collective_metric_dtype, synchronize
+
 from .coordination import coordinated_call
-from .random_state import preserve_rng_state
+from .stage_rng import preserve_stage_rng
 
 
 def evaluate_stage(
@@ -52,10 +54,9 @@ def evaluate_stage(
     total_loss, scored_tokens = 0.0, 0
 
     def sync():
-        if trainer.device.type == "cuda":
-            torch.cuda.synchronize(trainer.device)
+        synchronize(trainer.device)
 
-    with preserve_rng_state():
+    with preserve_stage_rng(trainer.device):
         try:
             coordinated_call(
                 lambda: cursor.load_state_dict({**snapshot, "position": 0}),
@@ -96,7 +97,7 @@ def evaluate_stage(
             sync()
             elapsed = torch.tensor(
                 time.perf_counter() - started,
-                dtype=torch.float64,
+                dtype=collective_metric_dtype(trainer.device),
                 device=trainer.device,
             )
             if dist.is_available() and dist.is_initialized():

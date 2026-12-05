@@ -8,6 +8,7 @@
 Run baseline then resume in separate torchrun launches with identical arguments.
 The baseline saves after update2 and records update3; resume must reproduce it.
 This is a bounded recovery contract, not a convergence or throughput benchmark.
+CUDA retains BF16 execution; --accelerator npu selects FP32 and rank checkpoints.
 """
 
 from __future__ import annotations
@@ -20,6 +21,46 @@ import random
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
+
+
+def initialize_accelerator(args, local_rank):
+    """Check the pinned NPU stack before initializing devices or process groups."""
+    import torch
+    import torch.distributed as dist
+
+    backend = "nccl"
+    if args.accelerator == "npu":
+        import torch_npu
+
+        if (
+            torch.__version__.split("+")[0] != "2.7.1"
+            or torch_npu.__version__.split("+")[0] != "2.7.1.post4"
+        ):
+            raise RuntimeError(
+                "NPU recovery requires torch==2.7.1 and torch-npu==2.7.1.post4"
+            )
+        if not dist.is_backend_available("hccl"):
+            raise RuntimeError("NPU recovery requires HCCL")
+        backend = "hccl"
+    device = torch.device(args.accelerator, local_rank)
+    getattr(torch, args.accelerator).set_device(device)
+    return device, backend
+
+
+def device_rng_snapshot(device):
+    """Keep CUDA's original fields, adding NPU's separate native DTensor state."""
+    import torch
+
+    if device.type == "npu":
+        from parascale.parallel.platform import capture_dtensor_rng
+
+        return {
+            "npu_rng": torch.npu.get_rng_state(device),
+            "dtensor_rng": capture_dtensor_rng(device),
+        }
+    return {
+        "cuda_rng": torch.cuda.get_rng_state(device) if device.type == "cuda" else None
+    }
 
 
 def training_fingerprint(model, optimizer, *, steps, initial):
@@ -80,9 +121,7 @@ def evaluate_restored_state(trainer, optimizer, runtime, cursor, *, max_batches)
                 "training_cursor": runtime.dataloader.state_dict(),
                 "evaluation_cursor": cursor.state_dict(),
                 "cpu_rng": torch.get_rng_state(),
-                "cuda_rng": torch.cuda.get_rng_state(trainer.device)
-                if trainer.device.type == "cuda"
-                else None,
+                **device_rng_snapshot(trainer.device),
             }
         )
 
@@ -103,8 +142,9 @@ def evaluate_restored_state(trainer, optimizer, runtime, cursor, *, max_batches)
     return {"state_before": before, "state_after": after, "evaluation": metrics}
 
 
-def parse_args():
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--accelerator", choices=("cuda", "npu"), default="cuda")
     parser.add_argument("--mode", choices=("baseline", "resume"), required=True)
     parser.add_argument("--model-path", type=Path, required=True)
     parser.add_argument("--corpus-path", type=Path, required=True)
@@ -125,7 +165,25 @@ def parse_args():
     )
     parser.add_argument("--evaluation-corpus", type=Path)
     parser.add_argument("--evaluation-max-batches", type=int, default=1)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    args.precision = "fp32" if args.accelerator == "npu" else "bf16"
+    if args.accelerator == "npu":
+        if args.checkpoint_format != "rank":
+            parser.error("NPU recovery supports rank checkpoints only")
+        if args.ddp_comm_hook != "none":
+            parser.error("NPU FP32 recovery does not support bf16_compress")
+    from parascale.parallel import DistributedParallelConfig
+
+    try:
+        DistributedParallelConfig(
+            args.dp,
+            args.tp,
+            args.pp,
+            microbatches=2,
+            pipeline_schedule=args.pipeline_schedule,
+        )
+    except ValueError as error:
+        parser.error(str(error))
     if args.evaluation_max_batches < 1:
         parser.error("--evaluation-max-batches must be positive")
     if args.evaluation_corpus is not None and args.mode != "resume":
@@ -156,13 +214,6 @@ def main():
     from tests.benchmarks.scripts.validate_llama_checkpoint import state_fingerprint
 
     rank = int(os.environ["RANK"])
-    device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
-    torch.cuda.set_device(device)
-    torch.set_num_threads(1)
-    torch.use_deterministic_algorithms(True)
-    torch.backends.cuda.matmul.allow_tf32 = False
-    torch.backends.cudnn.allow_tf32 = False
-    dist.init_process_group("nccl", device_id=device, timeout=timedelta(seconds=180))
     layout = DistributedParallelConfig(
         args.dp,
         args.tp,
@@ -170,6 +221,15 @@ def main():
         microbatches=2,
         pipeline_schedule=args.pipeline_schedule,
     )
+    layout.validate_world_size(int(os.environ["WORLD_SIZE"]))
+    device, backend = initialize_accelerator(args, int(os.environ["LOCAL_RANK"]))
+    torch.set_num_threads(1)
+    torch.use_deterministic_algorithms(True)
+    if args.accelerator == "cuda":
+        torch.backends.cuda.matmul.allow_tf32 = False
+        torch.backends.cudnn.allow_tf32 = False
+    init_kwargs = {"device_id": device} if args.accelerator == "cuda" else {}
+    dist.init_process_group(backend, timeout=timedelta(seconds=180), **init_kwargs)
     layout.validate_world_size(dist.get_world_size())
     try:
 
@@ -238,7 +298,7 @@ def main():
             "data": cursor.corpus.identity,
             "tokenizer": cursor.corpus.manifest["tokenizer"],
             "loss": "causal_next_token_v1",
-            "precision": "bf16",
+            "precision": args.precision,
         }
         trainer = DistributedTrainer(
             stage,
@@ -246,7 +306,7 @@ def main():
             example,
             summed_loss=loss,
             tensor_plan=stage.tensor_parallel_plan() or None,
-            precision="bf16",
+            precision=args.precision,
             checkpoint_context=context,
             ddp_comm_hook=args.ddp_comm_hook,
         )
@@ -286,7 +346,7 @@ def main():
         random.seed(seed)
         np.random.seed(seed)
         torch.manual_seed(seed)
-        torch.cuda.manual_seed(seed)
+        getattr(torch, args.accelerator).manual_seed(seed)
         if args.mode == "resume":
             source = args.checkpoint_dir
             if args.validate_catalog:
@@ -432,13 +492,16 @@ def main():
         dist.all_gather_object(errors, error)
         if any(errors):
             raise AssertionError(str(errors))
+        rng_state = device_rng_snapshot(device)
         result = {
             "update": updates[-1],
             "parameters_and_optimizer": fingerprints,
             "runtime": runtime.capture(),
             "cpu_rng": digest_tensor(torch.get_rng_state()),
-            "cuda_rng": digest_tensor(torch.cuda.get_rng_state(device)),
+            device.type + "_rng": digest_tensor(rng_state[device.type + "_rng"]),
         }
+        if args.accelerator == "npu":
+            result["dtensor_rng"] = state_fingerprint(rng_state["dtensor_rng"])
         serialized = json.dumps(result, sort_keys=True, allow_nan=False)
         args.output_dir.mkdir(parents=True, exist_ok=True)
         reference = args.output_dir / f"rank-{rank:05d}-baseline.json"
@@ -477,7 +540,8 @@ def main():
                         "pp": args.pp,
                         "pipeline_schedule": args.pipeline_schedule,
                         "checkpoint_format": args.checkpoint_format,
-                        "precision": "bf16",
+                        "precision": args.precision,
+                        "accelerator": args.accelerator,
                         "updates": updates,
                         "scope": "exact fresh-process update3 recovery"
                         if args.mode == "resume"

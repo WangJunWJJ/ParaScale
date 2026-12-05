@@ -34,6 +34,8 @@ class DetectionPostprocessor:
         *,
         image_index: int = 0,
     ) -> Dict[str, Any]:
+        if len(boxes) != len(scores) or len(boxes) != len(class_ids):
+            raise ValueError("boxes, scores and class_ids must have equal candidate counts")
         if self.config.mode == "async_cpu":
             with ThreadPoolExecutor(max_workers=1) as executor:
                 return executor.submit(
@@ -54,47 +56,42 @@ class DetectionPostprocessor:
             "python",
         )
 
-    def from_yolo_prediction(self, prediction: Any) -> Dict[str, Any]:
-        tensor = _first_prediction_tensor(prediction)
-        if not _looks_like_torch_tensor(tensor):
-            raise TypeError("YOLO prediction must be a torch-like tensor.")
-        if len(tensor.shape) != 3:
-            raise ValueError(
-                f"expected YOLO prediction with 3 dimensions, got {tensor.shape}"
-            )
-        if int(tensor.shape[1]) < int(tensor.shape[2]):
-            tensor = tensor.permute(0, 2, 1)
+    def from_batch_boxes_scores(
+        self, boxes: Any, scores: Any, class_ids: Any
+    ) -> Dict[str, Any]:
+        """Filter normalized xyxy detections per image, then merge results.
+
+        Inputs are equally sized batches of tensors or Python sequences.
+        Images may have different candidate counts. NMS and the detection
+        limit apply independently to each image, including empty images.
+        Mixed tensor/list batches report mixed backend metadata. Mismatched
+        batch sizes or per-image candidate counts raise ValueError.
+        """
+        if len(boxes) != len(scores) or len(boxes) != len(class_ids):
+            raise ValueError("boxes, scores and class_ids must have equal batch sizes")
+        backend = "torch" if _looks_like_torch_tensor(boxes) else "python"
+        if self.config.mode == "async_cpu":
+            backend = "async_cpu"
+        metadata = self._metadata(backend, "torch" if backend == "torch" else "python")
         merged: List[Dict[str, Any]] = []
-        for image_index in range(int(tensor.shape[0])):
-            per_image = tensor[image_index]
-            boxes_xywh = per_image[:, :4]
-            class_scores = per_image[:, 4:]
-            scores, class_ids = class_scores.max(dim=1)
-            boxes = _xywh_to_xyxy(boxes_xywh)
+        for image_index in range(len(boxes)):
             result = self.from_boxes_scores(
-                boxes,
-                scores,
-                class_ids,
+                boxes[image_index],
+                scores[image_index],
+                class_ids[image_index],
                 image_index=image_index,
             )
             merged.extend(result["boxes"])
+            for key in ("backend", "nms_backend"):
+                actual = result["postprocess"][key]
+                if image_index == 0:
+                    metadata[key] = actual
+                elif metadata[key] != actual:
+                    metadata[key] = "mixed"
         return {
             "boxes": merged,
             "num_boxes": len(merged),
-            "postprocess": self._metadata(
-                (
-                    "torch"
-                    if _looks_like_torch_tensor(tensor)
-                    and self.config.mode != "async_cpu"
-                    else self.config.mode
-                ),
-                (
-                    "torch"
-                    if _looks_like_torch_tensor(tensor)
-                    and self.config.mode != "async_cpu"
-                    else "python"
-                ),
-            ),
+            "postprocess": metadata,
         }
 
     def _from_boxes_scores_torch(
@@ -262,19 +259,6 @@ def _python_iou(box: Sequence[float], other: Sequence[float]) -> float:
         0.0, float(other[3]) - float(other[1])
     )
     return inter / max(area + other_area - inter, 1e-7)
-
-
-def _xywh_to_xyxy(boxes: Any) -> Any:
-    half = boxes[:, 2:4] / 2.0
-    top_left = boxes[:, 0:2] - half
-    bottom_right = boxes[:, 0:2] + half
-    return _torch_cat([top_left, bottom_right], dim=1)
-
-
-def _first_prediction_tensor(prediction: Any) -> Any:
-    if isinstance(prediction, (list, tuple)):
-        return prediction[0]
-    return prediction
 
 
 def _looks_like_torch_tensor(value: Any) -> bool:

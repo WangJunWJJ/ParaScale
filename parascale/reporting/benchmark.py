@@ -8,10 +8,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Dict, List
+from typing import TYPE_CHECKING, Any, Dict, List
 
 from parascale.contracts import MetricContract
-from parascale.runtime.context import RuntimeContext
+
+if TYPE_CHECKING:
+    from parascale.runtime.context import RuntimeContext
 
 
 @dataclass(frozen=True)

@@ -41,8 +41,53 @@ def full_tensor(value):
     return value.full_tensor() if hasattr(value, "full_tensor") else value
 
 
+def initialize_accelerator(args, local_rank):
+    """Qualify NPU software/backend before initializing any device or model."""
+    backend = "nccl"
+    if args.accelerator == "npu":
+        import torch_npu
+
+        if (
+            torch.__version__.split("+")[0] != "2.7.1"
+            or torch_npu.__version__.split("+")[0] != "2.7.1.post4"
+        ):
+            raise RuntimeError(
+                "NPU validation requires torch==2.7.1 and torch-npu==2.7.1.post4"
+            )
+        if not dist.is_backend_available("hccl"):
+            raise RuntimeError("NPU validation requires HCCL")
+        backend = "hccl"
+    getattr(torch, args.accelerator).set_device(local_rank)
+    return torch.device(args.accelerator, local_rank), backend
+
+
+def accelerator_record(device):
+    record = {"accelerator": device.type, "device_id": device.index}
+    if device.type == "cuda":
+        record["gpu_uuid"] = str(torch.cuda.get_device_properties(device).uuid)
+    return record
+
+
+def reference_autocast(args):
+    return torch.autocast(
+        args.accelerator,
+        dtype=torch.bfloat16,
+        enabled=args.accelerator == "cuda" and args.precision == "bf16",
+        cache_enabled=False,
+    )
+
+
+def parallelize_reference(reference, mesh, layers):
+    """Apply the independent native plan without Torch 2.7 root traversal."""
+    from torch.distributed.tensor.parallel import parallelize_module
+
+    for name, style in native_tensor_plan(layers).items():
+        parallelize_module(reference.get_submodule(name), mesh, style)
+
+
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--accelerator", choices=("cuda", "npu"), default="cuda")
     parser.add_argument("--dp", type=int, default=1)
     parser.add_argument("--tp", type=int, default=1)
     parser.add_argument("--pp", type=int, default=1)
@@ -93,8 +138,10 @@ def parse_args(argv=None):
         )
     except ValueError as error:
         parser.error(str(error))
-    if args.global_batch % (args.dp * args.microbatches):
-        parser.error("global batch must be divisible by DP * microbatches")
+    if args.accelerator == "npu" and args.precision != "fp32":
+        parser.error("NPU validation requires FP32")
+    if args.global_batch <= 0 or args.global_batch % (args.dp * args.microbatches):
+        parser.error("global batch must be positive and divisible by DP * microbatches")
     if args.steps < 2 or args.sequence_length < 2:
         parser.error("steps and sequence length must be at least two")
     if (args.model_path is None) != (args.data_file is None):
@@ -111,14 +158,17 @@ def parse_args(argv=None):
 def main():
     args, config = parse_args()
     local_rank = int(os.environ["LOCAL_RANK"])
-    torch.cuda.set_device(local_rank)
-    device = torch.device("cuda", local_rank)
-    dist.init_process_group("nccl", device_id=device, timeout=timedelta(seconds=180))
+    config.validate_world_size(int(os.environ["WORLD_SIZE"]))
+    device, backend = initialize_accelerator(args, local_rank)
+    # HCCL in torch-npu 2.7 does not accept the NCCL eager-init device_id path.
+    init_kwargs = {"device_id": device} if args.accelerator == "cuda" else {}
+    dist.init_process_group(backend, timeout=timedelta(seconds=180), **init_kwargs)
     try:
         config.validate_world_size(dist.get_world_size())
         replica, stage_index, _ = config.coordinates(dist.get_rank())
         torch.manual_seed(719)
-        torch.backends.cuda.matmul.allow_tf32 = False
+        if args.accelerator == "cuda":
+            torch.backends.cuda.matmul.allow_tf32 = False
         if args.model_path is None:
             model_config = LlamaConfig(
                 vocab_size=31,
@@ -181,12 +231,8 @@ def main():
             precision=args.precision,
         )
         if args.reference_layout == "matched-tp" and args.tp > 1:
-            from torch.distributed.tensor.parallel import parallelize_module
-
-            parallelize_module(
-                reference,
-                trainer.mesh["tp"],
-                native_tensor_plan(model_config.num_hidden_layers),
+            parallelize_reference(
+                reference, trainer.mesh["tp"], model_config.num_hidden_layers
             )
         optimizer = build_optimizer(
             stage,
@@ -241,12 +287,7 @@ def main():
             for token_batch, target_batch in zip(
                 inputs.split(microbatch_size), targets.split(microbatch_size)
             ):
-                with torch.autocast(
-                    "cuda",
-                    dtype=torch.bfloat16,
-                    enabled=args.precision == "bf16",
-                    cache_enabled=False,
-                ):
+                with reference_autocast(args):
                     prediction = reference(token_batch, use_cache=False).logits
                     reference_loss = objective(prediction, target_batch) / count
                 reference_loss.backward()
@@ -325,7 +366,7 @@ def main():
             records,
             {
                 "rank": dist.get_rank(),
-                "gpu_uuid": str(torch.cuda.get_device_properties(device).uuid),
+                **accelerator_record(device),
                 "max_abs_error": errors,
                 "max_tensor_relative_l2": relative_errors,
                 "strict_gate_mismatches": mismatches,

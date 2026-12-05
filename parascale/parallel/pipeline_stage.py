@@ -8,6 +8,7 @@
 from typing import Any
 
 import torch
+from torch.distributed.fsdp import FSDPModule
 from torch.distributed.pipelining import PipelineStage, Schedule1F1B, ScheduleGPipe
 
 from .precision import autocast_context
@@ -56,6 +57,10 @@ class PrecisionPipelineStage(PipelineStage):
         self.retain_outputs = False
         with autocast_context(precision, device):
             super().__init__(module, index, count, device, example, group=group)
+        if isinstance(module, FSDPModule):
+            # No-grad metadata inference leaves root FSDP unsharded. Restore the
+            # persistent parameters before callers construct their optimizer.
+            module.reshard()
 
     def forward_maybe_with_nosync(self, *args: Any, **kwargs: Any) -> Any:
         """Keep the native wrapper's synchronization behavior inside forward AMP."""
@@ -65,9 +70,27 @@ class PrecisionPipelineStage(PipelineStage):
     def forward_one_chunk(self, *args: Any, **kwargs: Any) -> Any:
         """Keep native backward caches, dropping only optional output references."""
         output = super().forward_one_chunk(*args, **kwargs)
-        if not self.retain_outputs:
+        # 2.7.1 get_fwd_send_ops indexes output_chunks, even on the last stage.
+        # Keep those references until the native schedule has waited for sends.
+        if not self.retain_outputs and torch.__version__.split("+")[0] != "2.7.1":
             self.output_chunks.clear()
         return output
+
+
+class _ForwardOnlyGPipe(ScheduleGPipe):
+    """Torch 2.7.1 native forward ordering with independently computed losses."""
+
+    def _maybe_compute_loss(self, stage, output, target_mbs, mb_index):
+        # 2.7 gates this hook on backward and returns before exporting losses.
+        if stage.is_last and self._loss_fn is not None:
+            self._internal_losses.append(
+                self._compute_loss(output, target_mbs[mb_index])
+            )
+
+    def _merge_outputs(self, output_chunks):
+        if not self._stage.retain_outputs:
+            return None
+        return super()._merge_outputs(output_chunks)
 
 
 class _OutputPolicy:
@@ -84,6 +107,14 @@ class _OutputPolicy:
         """Run pinned native evaluation while preserving subsequent training."""
         if self.scale_grads is not False:
             raise ValueError("Pipeline evaluation requires scale_grads=False")
+        if not callable(getattr(super(), "eval", None)):
+            return self._eval_forward_only(
+                *args,
+                target=target,
+                losses=losses,
+                return_outputs=return_outputs,
+                **kwargs,
+            )
         stage = self._stage
         original_backward = stage.has_backward
         original_retain_outputs = stage.retain_outputs
@@ -108,6 +139,68 @@ class _OutputPolicy:
             self._internal_losses.clear()
             stage.has_backward = original_backward
             stage.retain_outputs = original_retain_outputs
+
+    def _eval_forward_only(
+        self, *args, target=None, losses=None, return_outputs=False, **kwargs
+    ):
+        """Temporarily isolate 2.7.1 stage infrastructure, not its module/group."""
+        if torch.__version__.split("+")[0] != "2.7.1":
+            raise RuntimeError("Pipeline evaluation fallback requires PyTorch 2.7.1")
+        stage = self._stage
+        # Audited against v2.7.1 stage.py: step clears receive-buffer gradients,
+        # forward fills caches, and initialization mutates communication maps.
+        # Fresh containers/buffers preserve even an uninitialized training stage.
+        containers = (
+            "args_recv_info",
+            "act_send_info",
+            "grad_recv_info",
+            "outputs_grad",
+            "fwd_cache",
+            "bwd_cache",
+            "output_chunks",
+            "backward_state",
+            "dw_runner",
+        )
+        saved = {
+            name: getattr(stage, name)
+            for name in containers
+            + (
+                "grad_send_info",
+                "chunks",
+                "has_backward",
+                "retain_outputs",
+                "inputs_meta",
+                "_outputs_meta",
+            )
+        }
+        evaluator = None
+        try:
+            for name in containers:
+                setattr(stage, name, type(saved[name])())
+            stage.grad_send_info = None
+            stage.chunks = self._n_microbatches
+            stage.retain_outputs = return_outputs
+            with torch.no_grad():
+                evaluator = _ForwardOnlyGPipe(
+                    stage,
+                    self._n_microbatches,
+                    loss_fn=None,
+                    args_chunk_spec=self._args_chunk_spec,
+                    kwargs_chunk_spec=self._kwargs_chunk_spec,
+                    output_merge_spec=self._output_merge_spec,
+                    scale_grads=False,
+                )
+                # Keep _has_backward false, but use the executor's exact loss
+                # callback (including its token/microbatch normalization).
+                evaluator._loss_fn = self._loss_fn
+                output = evaluator.step(*args, target=target, **kwargs)
+                evaluator._update_losses(stage, losses)
+                return output
+        finally:
+            if evaluator is not None:
+                evaluator._internal_losses.clear()
+            for name, value in saved.items():
+                setattr(stage, name, value)
 
     def step(self, *args: Any, return_outputs: bool = False, **kwargs: Any) -> Any:
         self._stage.retain_outputs = return_outputs

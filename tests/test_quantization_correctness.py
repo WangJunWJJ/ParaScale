@@ -159,6 +159,135 @@ def test_selection_and_private_configuration():
         QuantizationConfig(quantizable_layers=["ConvTranspose2d"])
 
 
+class SharedArtifactState(nn.Module):
+    def __init__(self, kind, layout, shared):
+        super().__init__()
+        self.proj = nn.Linear(2, 2)
+        storage = torch.arange(8, dtype=torch.float32)
+        left = storage[:4].reshape(2, 2)
+        right = {
+            "exact": left,
+            "transpose": left.T,
+            "partial": storage[2:6].reshape(2, 2),
+            "disjoint": storage[4:].reshape(2, 2),
+        }[layout]
+        for name, value in (("left", left), ("right", right)):
+            value = value if shared else value.clone()
+            if kind == "parameter" or (kind == "mixed" and name == "left"):
+                parameter = self.left if shared and layout == "exact" and name == "right" else nn.Parameter(value)
+                self.register_parameter(name, parameter)
+            else:
+                self.register_buffer(name, value)
+
+    def forward(self, x):
+        return self.proj(x) + x @ self.left + x @ self.right
+
+
+@pytest.mark.parametrize("kind", ["parameter", "buffer", "mixed"])
+@pytest.mark.parametrize("layout", ["exact", "transpose", "partial"])
+def test_checkpoint_rejects_shared_storage_conflicts_before_copy(kind, layout, tmp_path):
+    from parascale.quantization import core
+
+    source = SharedArtifactState(kind, layout, shared=False).eval()
+    with torch.no_grad():
+        source.right.add_(10)
+    target = SharedArtifactState(kind, layout, shared=True).eval()
+    before = {name: value.clone() for name, value in target.state_dict().items()}
+    original_projection = target.proj
+    ptq = PostTrainingQuantization(source, QuantizationConfig(mode="ptq"))
+    ptq.prepare()
+    ptq.calibrate([torch.eye(2)])
+    ptq.convert()
+    path = tmp_path / "shared.pt"
+    ptq.export(path)
+    with patch.object(core.copy, "deepcopy", wraps=copy.deepcopy) as copied:
+        with patch.object(core, "make_quantized", wraps=core.make_quantized) as replaced:
+            with pytest.raises(ValueError, match="shared.*storage"):
+                load_quantized_model(path, target)
+        copied.assert_not_called()
+        replaced.assert_not_called()
+    assert target.proj is original_projection
+    for name, value in target.state_dict().items():
+        torch.testing.assert_close(value, before[name], rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("kind", ["parameter", "buffer", "mixed"])
+@pytest.mark.parametrize("layout", ["exact", "transpose", "partial", "disjoint"])
+def test_checkpoint_preserves_consistent_shared_storage(kind, layout, tmp_path):
+    source = SharedArtifactState(kind, layout, shared=False).eval()
+    target = SharedArtifactState(kind, layout, shared=True).eval()
+    ptq = PostTrainingQuantization(source, QuantizationConfig(mode="ptq"))
+    ptq.prepare()
+    ptq.calibrate([torch.eye(2)])
+    expected = ptq.convert()
+    path = tmp_path / "shared.pt"
+    ptq.export(path)
+    loaded, _, _ = load_quantized_model(path, target)
+    torch.testing.assert_close(loaded(torch.eye(2)), expected(torch.eye(2)))
+    torch.testing.assert_close(loaded.left, source.left)
+    torch.testing.assert_close(loaded.right, source.right)
+    if kind == "parameter" and layout == "exact":
+        assert loaded.left is loaded.right
+
+
+@pytest.mark.parametrize("shared", [False, True])
+def test_checkpoint_storage_preflight_distinguishes_meta_storages(shared):
+    from parascale.quantization.core import _validate_shared_storage
+
+    target = nn.Module()
+    target.register_buffer("left", torch.empty(2, device="meta"))
+    target.register_buffer("right", target.left if shared else torch.empty(2, device="meta"))
+    state = {"left": torch.ones(2), "right": torch.full((2,), 2.0)}
+    if shared:
+        with pytest.raises(ValueError, match="shared.*storage"):
+            _validate_shared_storage(target, state)
+    else:
+        _validate_shared_storage(target, state)
+    assert target.left.is_meta and target.right.is_meta
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_checkpoint_accepts_alias_removed_by_quantized_replacement(nested, tmp_path):
+    source = nn.Sequential(nn.Linear(2, 2)).eval()
+    if nested:
+        source = nn.Sequential(source).eval()
+    source.register_buffer("unused", torch.full((2,), 7.0))
+    target = copy.deepcopy(source)
+    path_to_linear = "0.0" if nested else "0"
+    target.unused = target.get_submodule(path_to_linear).bias.detach()
+    before = {name: value.clone() for name, value in target.state_dict().items()}
+    ptq = PostTrainingQuantization(source, QuantizationConfig(mode="ptq"))
+    ptq.prepare()
+    ptq.calibrate([torch.eye(2)])
+    expected = ptq.convert()
+    path = tmp_path / "removed-alias.pt"
+    ptq.export(path)
+
+    loaded, _, _ = load_quantized_model(path, target)
+
+    torch.testing.assert_close(loaded(torch.eye(2)), expected(torch.eye(2)))
+    torch.testing.assert_close(loaded.unused, source.unused)
+    torch.testing.assert_close(loaded.get_submodule(path_to_linear).bias,
+                               source.get_submodule(path_to_linear).bias)
+    assert loaded.unused.untyped_storage() is not loaded.get_submodule(path_to_linear).bias.untyped_storage()
+    for name, value in target.state_dict().items():
+        torch.testing.assert_close(value, before[name], rtol=0, atol=0)
+
+
+def test_replacement_keeps_conflict_checks_for_surviving_aliases():
+    from parascale.quantization.core import _validate_shared_storage
+
+    model = nn.Module()
+    model.proj = nn.Linear(2, 2)
+    model.register_buffer("proj_extra", model.proj.bias.detach())
+    model.register_buffer("other", model.proj.bias.detach())
+    state = {name: value.clone() for name, value in model.state_dict().items()}
+    state["other"].add_(10)
+    with pytest.raises(ValueError, match="shared.*storage"):
+        _validate_shared_storage(model, state, replaced_paths=("proj",))
+    _validate_shared_storage(model, state, replaced_paths=("",))
+
+
 @pytest.mark.parametrize("bits", [4, 8])
 def test_llama_ptq_qat_checkpoint(bits, tmp_path):
     transformers = pytest.importorskip("transformers")
@@ -479,3 +608,80 @@ def test_qat_conversion_rejects_configuration_changes(overrides):
     changed = QuantizationConfig.from_dict({**config.to_dict(), **overrides})
     with pytest.raises(ValueError, match="conversion configuration"):
         convert_qat_model(prepared, changed)
+
+
+@pytest.mark.parametrize("bits", [4, 8])
+@pytest.mark.parametrize("dtype", [torch.int8, torch.int16, torch.int32, torch.int64, torch.uint8])
+def test_integer_weight_codes_do_not_require_round(bits, dtype, monkeypatch):
+    config = QuantizationConfig(bits=bits)
+    qmin, qmax = config.get_qmin_qmax()
+    values = [0, 1, qmax, 0, 1] if dtype == torch.uint8 else [qmin, -1, 0, 1, qmax]
+    weight = torch.tensor([values], dtype=dtype)
+    layer = QuantizedLinear(5, 1, bias=False, quant_config=config)
+    original_round = torch.Tensor.round
+
+    def floating_round_only(tensor, *args, **kwargs):
+        if not tensor.is_floating_point():
+            raise RuntimeError("simulated device: round does not support integer dtype")
+        return original_round(tensor, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "round", floating_round_only)
+    layer.set_quantized_weight(weight, torch.ones(1), torch.zeros(1, dtype=torch.int32))
+    torch.testing.assert_close(layer.dequantized_weight(), weight.float(), rtol=0, atol=0)
+    assert layer.packed_weight.dtype == (torch.uint8 if bits == 4 else torch.int8)
+    assert layer.packed_weight.numel() == (3 if bits == 4 else 5)
+
+
+@pytest.mark.parametrize("bits", [4, 8])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32, torch.float64])
+def test_integral_float_weight_codes_remain_supported(bits, dtype):
+    config = QuantizationConfig(bits=bits)
+    qmin, qmax = config.get_qmin_qmax()
+    weight = torch.tensor([[qmin, 0, qmax]], dtype=dtype)
+    layer = QuantizedLinear(3, 1, bias=False, quant_config=config)
+    layer.set_quantized_weight(weight, torch.ones(1), torch.zeros(1, dtype=torch.int32))
+    torch.testing.assert_close(layer.dequantized_weight(), weight.float(), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("bits", [4, 8])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32, torch.float64])
+@pytest.mark.parametrize("invalid", ["fractional", "nan", "inf", "negative_inf", "low", "high"])
+def test_invalid_float_weight_codes_are_rejected_without_mutation(bits, dtype, invalid):
+    config = QuantizationConfig(bits=bits)
+    qmin, qmax = config.get_qmin_qmax()
+    value = {"fractional": 0.5, "nan": float("nan"), "inf": float("inf"),
+             "negative_inf": -float("inf"), "low": qmin - 1, "high": qmax + 1}[invalid]
+    layer = QuantizedLinear(1, 1, bias=False, quant_config=config)
+    before = copy.deepcopy(layer.state_dict())
+    with pytest.raises(ValueError, match="in-range integers"):
+        layer.set_quantized_weight(
+            torch.tensor([[value]], dtype=dtype), torch.ones(1), torch.zeros(1),
+        )
+    for key, tensor in layer.state_dict().items():
+        torch.testing.assert_close(tensor, before[key], rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("bits", [4, 8])
+@pytest.mark.parametrize("value", [-(2**63), -(2**53) - 1, -129, 128, 2**53 + 1, 2**63 - 1])
+def test_large_integer_weight_codes_are_rejected_before_float_conversion(bits, value, monkeypatch):
+    layer = QuantizedLinear(1, 1, bias=False, quant_config=QuantizationConfig(bits=bits))
+    weight = torch.tensor([[value]], dtype=torch.int64)
+
+    def forbidden_float(*args, **kwargs):
+        raise AssertionError("integer code validation must not convert through float")
+
+    monkeypatch.setattr(torch.Tensor, "float", forbidden_float)
+    with pytest.raises(ValueError, match="in-range integers"):
+        layer.set_quantized_weight(weight, torch.ones(1), torch.zeros(1))
+
+
+@pytest.mark.parametrize("bits", [4, 8])
+@pytest.mark.parametrize("dtype", [torch.bool, torch.complex64, torch.complex128, torch.qint8])
+def test_unsupported_weight_code_dtypes_are_rejected(bits, dtype):
+    layer = QuantizedLinear(1, 1, bias=False, quant_config=QuantizationConfig(bits=bits))
+    weight = (
+        torch.quantize_per_tensor(torch.ones(1, 1), 1.0, 0, dtype)
+        if dtype == torch.qint8 else torch.ones(1, 1, dtype=dtype)
+    )
+    with pytest.raises(ValueError, match="dtype"):
+        layer.set_quantized_weight(weight, torch.ones(1), torch.zeros(1))

@@ -33,12 +33,13 @@ def test_requires_caller_initialized_process_group(torch):
 def test_untested_torch_version_rejected_before_mutation(torch, monkeypatch):
     monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
     monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 1)
+    monkeypatch.setattr(torch.distributed, "get_backend", lambda: "nccl")
     monkeypatch.setattr(torch, "__version__", "2.5.0a0+nv24.08")
     with pytest.raises(ValueError, match="torch==2.9.1"):
         DistributedTrainer(
             torch.nn.Linear(2, 2),
             DistributedParallelConfig(),
-            torch.zeros(1, 2),
+            SimpleNamespace(device=torch.device("cuda:0")),
             torch.nn.MSELoss(),
         )
 

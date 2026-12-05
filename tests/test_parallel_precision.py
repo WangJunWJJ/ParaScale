@@ -382,6 +382,73 @@ def test_pipeline_inference_and_forward_share_precision(monkeypatch, precision):
     assert output.requires_grad
 
 
+@pytest.mark.parametrize("optimizer_type", [torch.optim.SGD, torch.optim.AdamW])
+def test_pipeline_metadata_restores_fsdp_optimizer_parameter_identity(
+    monkeypatch, optimizer_type
+):
+    from torch.distributed.fsdp import FSDPModule
+    from torch.distributed.pipelining import PipelineStage
+
+    from parascale.parallel.pipeline_stage import PrecisionPipelineStage
+
+    class FakeFSDP(FSDPModule, torch.nn.Module):
+        def __new__(cls):
+            return object.__new__(cls)
+
+        def __init__(self):
+            torch.nn.Module.__init__(self)
+            self.weight = torch.nn.Parameter(torch.tensor([2.0]))
+            # Keep the persistent shard outside the module parameter registry.
+            self.shards = [self.weight]
+
+        def forward(self, inputs):
+            if self.weight is self.shards[0]:
+                self.weight = torch.nn.Parameter(self.weight.detach().clone())
+            return inputs * self.weight
+
+        def reshard(self):
+            self.weight = self.shards[0]
+
+        def post_backward(self):
+            # Model native reduce-scatter: gradients belong to persistent shards.
+            full = self.weight
+            shard = self.shards[0]
+            gradient = full.grad.detach().clone()
+            shard.grad = gradient if shard.grad is None else shard.grad + gradient
+            full.grad = None
+            self.reshard()
+
+    def initialize(self, module, index, count, device, example, **kwargs):
+        self.submod, self.device = module, device
+        with torch.no_grad():
+            self.inferred_shape = module(example).shape
+        assert module.weight is not module.shards[0]
+
+    monkeypatch.setattr(PipelineStage, "__init__", initialize)
+    module = FakeFSDP()
+    inputs = torch.tensor([3.0])
+    stage = PrecisionPipelineStage(
+        module, 0, 2, inputs.device, inputs, group=None, precision="fp32"
+    )
+    optimizer = optimizer_type(module.parameters(), lr=0.1)
+    assert optimizer.param_groups[0]["params"][0] is module.shards[0]
+    assert stage.inferred_shape == inputs.shape
+    reference = torch.nn.Parameter(module.weight.detach().clone())
+    reference_optimizer = optimizer_type([reference], lr=0.1)
+    for _ in range(2):
+        optimizer.zero_grad(set_to_none=True)
+        reference_optimizer.zero_grad(set_to_none=True)
+        assert module.shards[0].grad is None
+        module(inputs).square().sum().backward()
+        module.post_backward()
+        (inputs * reference).square().sum().backward()
+        assert optimizer.param_groups[0]["params"][0] is module.weight
+        torch.testing.assert_close(module.weight.grad, reference.grad)
+        optimizer.step()
+        reference_optimizer.step()
+        torch.testing.assert_close(module.weight, reference)
+
+
 def test_pipeline_schedule_disables_ambient_backward_autocast(monkeypatch):
     trainer = trainer_fixture("bf16")
     from parascale.parallel import DistributedParallelConfig

@@ -351,9 +351,11 @@ def _datacomp_entry_to_sample(
                     message="Palette images with Transparency expressed in bytes should be converted to RGBA images",
                     category=UserWarning,
                 )
-                image = Image.open(io.BytesIO(image_bytes)).convert("RGB")
-            original_width, original_height = image.size
-            image = image.resize((spec.image_size, spec.image_size))
+                with Image.open(io.BytesIO(image_bytes)) as source:
+                    original_width, original_height = source.size
+                    # RGB conversion otherwise copies the full-resolution image.
+                    image = source if source.mode == "RGB" else source.convert("RGB")
+                    image = image.resize((spec.image_size, spec.image_size))
             decode_ms = (time.perf_counter() - decode_start) * 1000.0
             tensor_start = time.perf_counter()
             byte_tensor = torch.frombuffer(
@@ -363,7 +365,7 @@ def _datacomp_entry_to_sample(
                 byte_tensor.view(spec.image_size, spec.image_size, 3)
                 .permute(2, 0, 1)
                 .float()
-                / 255.0
+                .div_(255.0)
             )
             tensor_ms = (time.perf_counter() - tensor_start) * 1000.0
         except Exception as exc:

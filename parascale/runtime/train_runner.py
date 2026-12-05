@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import os
 import time
 from copy import deepcopy
 from pathlib import Path
@@ -281,8 +282,15 @@ def run_train_from_config(
                 )
             )
         else:
+            import torch
+
+            from parascale.runtime.backends.devices import resolve_torch_device
+
+            execution_device = resolve_torch_device(
+                torch, local_rank=int(os.environ.get("LOCAL_RANK", "0") or 0)
+            )
             loss_fn, objective_metadata = build_distillation_objective(
-                model, distillation, teacher_spec
+                model, distillation, teacher_spec, device=execution_device
             )
     if workload_objective:
         objective_metadata["workload"] = workload_objective

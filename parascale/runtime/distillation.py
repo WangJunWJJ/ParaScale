@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from contextlib import contextmanager
 from copy import deepcopy
 from pathlib import Path
 from typing import Any
@@ -16,6 +17,44 @@ from typing import Any
 from parascale.config import ParaScaleConfig
 from parascale.distillation import DetectionDistillationConfig, DistillationConfig
 from parascale.runtime.lifecycle import is_distributed_launch
+
+
+@contextmanager
+def _preserve_teacher_rng(device):
+    """Preserve host and one requested-device RNG, without accelerator probes.
+
+    Snapshot the requested local device even before its first allocation: teacher
+    builders may call manual_seed, which also changes lazy accelerator seeds.
+    A missing index means the requested backend's current device. This
+    single-process path does not preserve other devices' RNG streams.
+    """
+    import torch
+
+    from parascale.runtime.training.random_state import (
+        capture_rng_state,
+        restore_rng_state,
+    )
+
+    device = torch.device(device) if isinstance(device, str) else device
+    if device.type not in {"cpu", "cuda", "npu"}:
+        raise ValueError("teacher RNG device must be CPU, CUDA or NPU")
+    host = capture_rng_state()
+    cpu = torch.get_rng_state()
+    accelerator = None
+    try:
+        if device.type != "cpu":
+            backend = getattr(torch, device.type, None)
+            if backend is None:
+                raise RuntimeError(f"Requested teacher RNG backend is unavailable: {device.type}")
+            index = backend.current_device() if device.index is None else device.index
+            accelerator = (backend, index, backend.get_rng_state(index))
+        yield
+    finally:
+        restore_rng_state(host)
+        torch.set_rng_state(cpu)
+        if accelerator is not None:
+            backend, index, state = accelerator
+            backend.set_rng_state(state, index)
 
 
 def validate_distillation_request(
@@ -95,16 +134,27 @@ def build_distillation_objective(
     student: Any,
     config: DistillationConfig,
     teacher_spec: dict[str, Any],
+    *,
+    device: Any = None,
 ) -> tuple[Any, dict[str, Any]]:
     """Load a frozen teacher and return a loss callable plus a resume contract.
 
     Accepts a tensor state dictionary or a native backend_state.pt checkpoint.
     Teacher state and optimizer are never embedded in student checkpoints.
     Invalid or incomplete teacher state raises ValueError or RuntimeError.
+
+    device is an optional RNG-only hint for the student's intended execution
+    device. Pre-placement callers must pass it explicitly; the default protects
+    the student's existing parameter device, which may still be CPU. It does
+    not place either model or change backend/precision capability gates.
     """
     from parascale.distillation import OnlineDistillationLoss
 
-    teacher, metadata = _load_teacher(student, teacher_spec)
+    teacher, metadata = (
+        _load_teacher(student, teacher_spec)
+        if device is None
+        else _load_teacher(student, teacher_spec, device=device)
+    )
     if config.task == "causal_lm":
         student_tokenizer = getattr(student, "tokenizer_identity", None)
         teacher_tokenizer = getattr(teacher, "tokenizer_identity", None)
@@ -132,7 +182,7 @@ def build_detection_distillation_components(student, config, teacher_spec, loss_
     return model, objective, metadata
 
 
-def _load_teacher(student, teacher_spec):
+def _load_teacher(student, teacher_spec, *, device=None):
     import torch
 
     from parascale.workloads import build_training_components
@@ -165,7 +215,10 @@ def _load_teacher(student, teacher_spec):
         ).encode("utf-8")
     ).hexdigest()
     # Teacher initialization must not alter the student's dropout/RNG trajectory.
-    with torch.random.fork_rng():
+    if device is None:
+        parameter = next(student.parameters(), None)
+        device = parameter.device if parameter is not None else torch.device("cpu")
+    with _preserve_teacher_rng(device):
         teacher, teacher_optimizer, teacher_data, _ = build_training_components(
             teacher_config
         )

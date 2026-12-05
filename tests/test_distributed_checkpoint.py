@@ -364,6 +364,71 @@ def runtime(monkeypatch):
     return trainer, optimizer, calls
 
 
+@pytest.mark.parametrize("legacy_missing_tracker", [False, True])
+def test_npu_rank_checkpoint_preserves_rng_without_touching_cuda(
+    tmp_path, runtime, monkeypatch, legacy_missing_tracker
+):
+    trainer, optimizer, _ = runtime
+    device = SimpleNamespace(type="npu", index=0)
+    trainer.device = device
+    native_device = torch.device
+    monkeypatch.setattr(
+        torch,
+        "device",
+        lambda value: device if value is device else native_device(value),
+    )
+    state = torch.get_rng_state().clone()
+    restored = []
+    monkeypatch.setattr(
+        torch,
+        "npu",
+        SimpleNamespace(
+            get_rng_state=lambda value: state.clone(),
+            set_rng_state=lambda value, target: restored.append((value, target)),
+        ),
+        raising=False,
+    )
+    generator = torch.Generator
+    monkeypatch.setattr(torch, "Generator", lambda *, device: generator(device="cpu"))
+    checkpoint.save_checkpoint(trainer, tmp_path, optimizer, step=3)
+    payload = torch.load(tmp_path / "rank-00000.pt", weights_only=False)
+    assert "npu_rng" in payload and "cuda_rng" not in payload
+    if legacy_missing_tracker:
+        payload.pop("dtensor_rng", None)
+        rank_file = tmp_path / "rank-00000.pt"
+        torch.save(payload, rank_file)
+        manifest_file = tmp_path / "manifest.json"
+        metadata = json.loads(manifest_file.read_text())
+        metadata["files"][0]["sha256"] = checkpoint._digest(rank_file)
+        manifest_file.write_text(json.dumps(metadata))
+        model_load, optimizer_load, cpu_rng, tracker_restore = (
+            Mock() for _ in range(4)
+        )
+        monkeypatch.setattr(trainer.module, "load_state_dict", model_load)
+        monkeypatch.setattr(optimizer, "load_state_dict", optimizer_load)
+        monkeypatch.setattr(torch, "set_rng_state", cpu_rng)
+        monkeypatch.setattr(checkpoint, "restore_dtensor_rng", tracker_restore)
+        with pytest.raises(RuntimeError, match="payload schema mismatch"):
+            checkpoint.load_checkpoint(trainer, tmp_path, optimizer)
+        for application in (model_load, optimizer_load, cpu_rng, tracker_restore):
+            application.assert_not_called()
+        assert not restored
+        return
+    assert "dtensor_rng" in payload and payload["dtensor_rng"] is None
+    assert checkpoint.load_checkpoint(trainer, tmp_path, optimizer) == 3
+    assert len(restored) == 1 and restored[0][1] is device
+    assert torch.equal(restored[0][0], state)
+
+
+def test_npu_payload_rejects_cpu_rng_layout_before_mutation(tmp_path, runtime):
+    trainer, optimizer, _ = runtime
+    checkpoint.save_checkpoint(trainer, tmp_path, optimizer, step=3)
+    payload = torch.load(tmp_path / "rank-00000.pt", weights_only=False)
+    metadata = json.loads((tmp_path / "manifest.json").read_text())
+    with pytest.raises(ValueError, match="schema"):
+        checkpoint._validate_payload(payload, metadata, SimpleNamespace(type="npu"))
+
+
 @pytest.mark.parametrize("action", ["save", "load"])
 def test_live_execution_policy_drift_precedes_checkpoint_io(tmp_path, runtime, action):
     trainer, optimizer, _ = runtime

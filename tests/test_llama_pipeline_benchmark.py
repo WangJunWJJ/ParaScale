@@ -260,3 +260,192 @@ def test_boundary_validator_supports_dp2_with_either_schedule(schedule):
         2,
         4,
     )
+
+
+@pytest.mark.parametrize(
+    "layout",
+    [
+        (1, 1, 1),
+        (2, 1, 1),
+        (4, 1, 1),
+        (1, 2, 1),
+        (1, 1, 2),
+        (2, 2, 1),
+        (2, 1, 2),
+        (1, 2, 2),
+        (2, 2, 2),
+    ],
+)
+def test_llama_npu_validator_admits_fp32_layouts_without_device_init(
+    layout, monkeypatch
+):
+    from tests.benchmarks.scripts import validate_llama_parallel as validator
+
+    monkeypatch.setattr(torch.cuda, "set_device", Mock(side_effect=AssertionError))
+    argv = ["--output", "out.json", "--accelerator", "npu"]
+    for flag, size in zip(("--dp", "--tp", "--pp"), layout):
+        argv += [flag, str(size)]
+    args, config = validator.parse_args(argv)
+    assert args.accelerator == "npu" and args.precision == "fp32"
+    assert config.world_size == layout[0] * layout[1] * layout[2]
+
+
+def test_llama_accelerator_defaults_to_cuda():
+    from tests.benchmarks.scripts.validate_llama_parallel import parse_args
+
+    assert parse_args(["--output", "out.json"])[0].accelerator == "cuda"
+
+
+@pytest.mark.parametrize(
+    "extra", [["--precision", "bf16"], ["--tp", "4"], ["--dp", "4", "--pp", "2"]]
+)
+def test_llama_npu_validator_rejects_unqualified_requests(extra, capsys):
+    from tests.benchmarks.scripts.validate_llama_parallel import parse_args
+
+    with pytest.raises(SystemExit):
+        parse_args(["--output", "out.json", "--accelerator", "npu"] + extra)
+    assert "unrecognized arguments" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "version,extension,backend",
+    [
+        ("2.9.1", "2.7.1.post4", True),
+        ("2.7.1", "2.7.1.post3", True),
+        ("2.7.1", "2.7.1.post4", False),
+    ],
+)
+def test_llama_npu_runtime_preflight_precedes_device_init(
+    monkeypatch, version, extension, backend
+):
+    import sys
+
+    from tests.benchmarks.scripts import validate_llama_parallel as validator
+
+    npu = SimpleNamespace(set_device=Mock(side_effect=AssertionError("device touched")))
+    monkeypatch.setitem(
+        sys.modules, "torch_npu", SimpleNamespace(__version__=extension)
+    )
+    monkeypatch.setattr(torch, "__version__", version)
+    monkeypatch.setattr(torch, "npu", npu, raising=False)
+    monkeypatch.setattr(validator.dist, "is_backend_available", lambda name: backend)
+    args, _ = validator.parse_args(["--output", "out.json", "--accelerator", "npu"])
+    with pytest.raises((ValueError, RuntimeError), match="2.7.1|HCCL"):
+        validator.initialize_accelerator(args, 0)
+    npu.set_device.assert_not_called()
+
+
+@pytest.mark.parametrize("accelerator", ["cuda", "npu"])
+def test_llama_accelerator_initialization_and_metadata(monkeypatch, accelerator):
+    import sys
+
+    from tests.benchmarks.scripts import validate_llama_parallel as validator
+
+    api = SimpleNamespace(
+        set_device=Mock(),
+        get_device_properties=Mock(return_value=SimpleNamespace(uuid="real-cuda-uuid")),
+    )
+    monkeypatch.setattr(torch, accelerator, api, raising=False)
+    monkeypatch.setattr(
+        torch, "device", lambda kind, index: SimpleNamespace(type=kind, index=index)
+    )
+    monkeypatch.setattr(torch, "__version__", "2.7.1+local")
+    monkeypatch.setitem(
+        sys.modules, "torch_npu", SimpleNamespace(__version__="2.7.1.post4+local")
+    )
+    monkeypatch.setattr(
+        validator.dist, "is_backend_available", lambda name: name == "hccl"
+    )
+    args, _ = validator.parse_args(
+        ["--output", "out.json", "--accelerator", accelerator]
+    )
+    device, backend = validator.initialize_accelerator(args, 3)
+    assert backend == ("hccl" if accelerator == "npu" else "nccl")
+    api.set_device.assert_called_once_with(3)
+    record = validator.accelerator_record(device)
+    assert record["accelerator"] == accelerator and record["device_id"] == 3
+    if accelerator == "cuda":
+        assert record["gpu_uuid"] == "real-cuda-uuid"
+    else:
+        assert "gpu_uuid" not in record
+        api.get_device_properties.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "accelerator,precision,enabled",
+    [("cuda", "bf16", True), ("cuda", "fp32", False), ("npu", "fp32", False)],
+)
+def test_llama_reference_autocast_uses_selected_device(
+    monkeypatch, accelerator, precision, enabled
+):
+    from tests.benchmarks.scripts import validate_llama_parallel as validator
+
+    autocast = Mock()
+    monkeypatch.setattr(torch, "autocast", autocast)
+    validator.reference_autocast(
+        SimpleNamespace(accelerator=accelerator, precision=precision)
+    )
+    autocast.assert_called_once_with(
+        accelerator, dtype=torch.bfloat16, enabled=enabled, cache_enabled=False
+    )
+
+
+def test_llama_independent_reference_applies_exact_plan_entries(monkeypatch):
+    from torch.distributed.tensor import parallel
+
+    from tests.benchmarks.scripts import validate_llama_parallel as validator
+
+    plan = validator.native_tensor_plan(2)
+    leaves = {name: object() for name in plan}
+    reference = SimpleNamespace(get_submodule=Mock(side_effect=leaves.__getitem__))
+    apply = Mock()
+    monkeypatch.setattr(parallel, "parallelize_module", apply)
+    monkeypatch.setattr(validator, "native_tensor_plan", lambda layers: plan)
+    mesh = object()
+    validator.parallelize_reference(reference, mesh, 2)
+    assert apply.call_count == len(plan)
+    assert [call.args for call in apply.call_args_list] == [
+        (leaves[name], mesh, style) for name, style in plan.items()
+    ]
+
+
+def test_llama_cuda_initialization_does_not_import_torch_npu(monkeypatch):
+    import sys
+
+    from tests.benchmarks.scripts import validate_llama_parallel as validator
+
+    monkeypatch.setitem(sys.modules, "torch_npu", None)
+    monkeypatch.setattr(torch.cuda, "set_device", Mock())
+    args, _ = validator.parse_args(["--output", "out.json"])
+    device, backend = validator.initialize_accelerator(args, 0)
+    assert device.type == "cuda" and backend == "nccl"
+
+
+@pytest.mark.parametrize("accelerator", ["cuda", "npu"])
+def test_llama_process_group_initialization_uses_backend_specific_kwargs(
+    monkeypatch, accelerator
+):
+    import sys
+
+    from tests.benchmarks.scripts import validate_llama_parallel as validator
+
+    monkeypatch.setattr(
+        sys, "argv", ["validate", "--output", "out.json", "--accelerator", accelerator]
+    )
+    monkeypatch.setenv("LOCAL_RANK", "0")
+    monkeypatch.setenv("WORLD_SIZE", "1")
+    device = object()
+    backend = "hccl" if accelerator == "npu" else "nccl"
+    monkeypatch.setattr(
+        validator, "initialize_accelerator", lambda *args: (device, backend)
+    )
+    initialize = Mock(side_effect=RuntimeError("stop before model compute"))
+    monkeypatch.setattr(validator.dist, "init_process_group", initialize)
+    with pytest.raises(RuntimeError, match="stop before model compute"):
+        validator.main()
+    assert initialize.call_args.args == (backend,)
+    assert initialize.call_args.kwargs["timeout"].total_seconds() == 180
+    if accelerator == "cuda":
+        assert initialize.call_args.kwargs["device_id"] is device
+    else:
+        assert "device_id" not in initialize.call_args.kwargs

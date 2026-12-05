@@ -383,6 +383,12 @@ SDK 使用 `TrainEngine.fit(..., scheduler_builder=factory)` 将调度器绑定�
 
 浮点执行设置 `inference.execution: float`。CUDA 支持 `precision: fp32/bf16/fp16`；CPU 仅支持 FP32。FP16 使用动态 KV cache 和非编译执行，现阶段拒绝 FP16 与 reference/GemLite INT8 或静态缓存组合。可直接使用示例中的 `float_fp16.json`，每次运行指定新的输出目录，不能覆盖模型、输入或已有结果。
 
+Ascend 使用显式 `runtime.device: npu:0`；支持浮点、参考量化和 `inference.execution: npu_int8`。原生 INT8 为 W8A16，仅支持 BF16、动态 KV cache、`compile_mode: off`、`attention_policy: auto`，需要匹配的规范 PTQ/QAT 产物和模型配置/tokenizer。限定软件栈、重载顺序及配置见[量化指南](quantization.md#native-ascend-int8-execution)。不支持的组合明确报错，不回退到 CPU；当前没有通过 NPU INT8 加速验收。
+
+公开 causal-LM 推理会在设备端累计原始 logits 的 NaN/Inf 状态，每批生成结束后检查一次；异常批次不写入最终输出，已产生的部分结果保留在 `.partial` 文件中并关闭模型。这是延迟拒绝，不是提前中止或生成质量评估。该检查具有实际开销，性能对照必须使用一致的检查策略。
+
+稳态端到端吞吐读取 `metrics.end_to_end_generated_tokens_per_second`，对应 `timing.measured_wall_seconds`，包括取数、输入准备、传输、预测、后处理和输出回调，排除加载与预热。旧 `generated_tokens_per_second` 仅覆盖预测/后处理，不能混用两种口径。空测量窗口吞吐为零，不额外增加设备同步。
+
 这是单设备离线生成入口，不是 HTTP 服务或连续批处理服务。摘要区分模型准备、预热和稳态生成；输出 token 数按实际 EOS 停止计算。生成链路功能通过不等于指定 LLaMA-7B 的质量、吞吐或整体生产验收通过，目标边界见[生产工具验收基线](production_acceptance.md)。
 
 ### 7.12 本地 diffusion 图像生成
@@ -407,6 +413,21 @@ SDK 使用 `TrainEngine.fit(..., scheduler_builder=factory)` 将调度器绑定�
 
 经验上，小中型视觉/多模态任务可以优先尝试 native DDP，并用 FSDP/DeepSpeed 做基线。大模型、显存压力和 ZeRO 能力优先使用 DeepSpeed 或 FSDP。
 
+### 8.1 GPU/NPU 多维并行边界
+
+显式 Python API `DistributedTrainer` 复用同一套执行逻辑，接入 CUDA/NCCL 和
+Ascend/HCCL，提供 TP2、PP2、DP2×TP2、DP2×PP2、TP2×PP2，以及需要八张卡的
+DP2×TP2×PP2。调用者必须提供本 rank 的模型 stage、明确的 TP 切分计划及数据；
+它不是任意模型自动切分入口。
+
+GPU 使用 Torch 2.9.1；NPU 当前限定 Torch 2.7.1、torch-npu 2.7.1.post4 和 FP32。
+NPU 支持前向评估及同拓扑 rank checkpoint 保存/恢复，包含当前 NPU 的 RNG；
+尚不支持 NPU DCP、BF16/FP16 或跨硬件恢复。高层 `native_parallel` Llama CLI
+通过 `runtime.device: npu` 选择 NPU，可配置八卡 DP2×TP2×PP2；`auto` 仍默认 CUDA。
+CUDA CLI 最多四卡，八 GPU 3D 暂使用实验性 Python API。四卡 A6000 的验证不能代替 GPU 八卡
+3D 验收，短步数值对齐也不能代替真实模型收敛、性能与长跑验证。
+运行方法及详细边界见 [多维并行说明](distributed_parallel.md)。
+
 ## 9. 数据管线
 
 ParaScale 的数据层主要覆盖：
@@ -426,11 +447,13 @@ ParaScale 的数据层主要覆盖：
 | `prefetch_factor` | 增加 DataLoader 预取深度 |
 | `persistent_workers` | 避免每个 epoch 反复创建 worker |
 | `pin_memory` | CUDA 场景下加速 host-to-device 传输 |
-| `device_prefetch` / `cuda_prefetch` | 尝试把 H2D 传输和计算重叠 |
+| `device_prefetch` / `cuda_prefetch` | 使用 CUDA/NPU 独立流，尝试把设备传输和计算重叠；默认关闭 |
 | tensor cache | 缓存昂贵图像预处理结果 |
 | processor cache | 缓存多模态 processor 结果 |
 
 如果 benchmark 中 `dataloader_wait_ms` 偏高，优先检查数据路径、磁盘吞吐、worker 数、cache 命中率和 batch 形状分布。
+
+设备流预取不等同于 CPU 数据加载并行，也不会增加容器 `/dev/shm`。开启前应固定模型、数据、精度、batch 和 worker 数做配对测试；不要仅因设备支持预取就默认启用。`device_prefetch_h2d_ms` 和 `device_prefetch_wait_ms` 是主机侧调用耗时，不是经过设备同步的传输或等待时间。直接使用预取迭代器时，输入设备张量应在源设备当前流上就绪，输出交付到调用 `next()` 时的当前流；调用方后续换流使用需自行建立同步关系。
 
 ## 10. Benchmark 与报告
 
@@ -667,6 +690,12 @@ with open("predictions.jsonl", "w", encoding="utf-8") as stream:
 ### 14.6 如何判断性能结论可信？
 
 可信结论至少需要同一硬件、同一数据、同一模型、同一 batch budget、同一精度、同一 warmup 和同一测量窗口。报告中还应包含原始配置、运行日志、吞吐、显存、dataloader wait 和 checkpoint 验证结果。
+
+### 14.7 遇到 `nonfinite backward loss` 后如何处理？
+
+公共 `TrainEngine` 会在每个普通或累积 microbatch 的反向计算前检查实际 backward loss。发生 NaN/Inf 时，当前引擎终止，后续 `fit`、`backward`、`step` 和保存 checkpoint 均被拒绝，避免残留累积梯度进入更新。应排查数据、数值范围和学习率，丢弃残留梯度，使用新引擎从最后一个成功的 checkpoint 恢复；不要绕过引擎直接调用 optimizer。
+
+默认数据并行组会先交换健康标志，使参与 rank 一致拒绝异常损失。该机制要求各 rank 按相同顺序进入检查，不负责处理前向阶段异常、进程失联或任意自定义子组。它不是通用的梯度有限性检查；有限 loss 引发的 AMP 缩放梯度溢出仍由 GradScaler 跳步处理。性能对照必须包含该检查及同步开销。
 
 ## 15. 下一步阅读
 
