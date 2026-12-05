@@ -45,11 +45,13 @@ class StageTrainingPlan:
     timeout_seconds: int
     optimizer_spec: OptimizerSpec
     scheduler_spec: SchedulerSpec | None
+    accelerator: str = "cuda"
 
     def to_dict(self) -> dict[str, Any]:
         """Describe exact topology and unique-sample accounting, without assets."""
         payload = {
             "training_backend": "native_parallel",
+            "accelerator": self.accelerator,
             "config_data": self.config_data,
             "config": self.config.to_dict(),
             "topology": asdict(self.topology),
@@ -148,10 +150,25 @@ def build_stage_training_plan(config_data: dict) -> StageTrainingPlan:
     runtime = data.get("runtime", {})
     if not isinstance(runtime, dict):
         raise ValueError("runtime must be a mapping")
-    if runtime.get("device", "auto") not in ("cuda", "auto"):
-        raise ValueError("native_parallel requires runtime.device=cuda or auto")
-    if runtime.get("accelerator", "auto") not in ("cuda", "auto"):
-        raise ValueError("native_parallel requires runtime.accelerator=cuda or auto")
+    device = runtime.get("device", "auto")
+    accelerator = runtime.get("accelerator", "auto")
+    for key, value in (("device", device), ("accelerator", accelerator)):
+        if value not in ("cuda", "npu", "auto"):
+            raise ValueError(
+                f"native_parallel requires runtime.{key}=cuda, npu or auto"
+            )
+    if device != "auto" and accelerator != "auto" and device != accelerator:
+        raise ValueError("runtime.device and runtime.accelerator conflict")
+    accelerator = device if accelerator == "auto" else accelerator
+    if accelerator == "auto":
+        accelerator = "cuda"
+    if accelerator == "npu":
+        if config.precision != "fp32":
+            raise ValueError("native_parallel NPU requires FP32 precision")
+        if config.checkpoint_format != "rank":
+            raise ValueError("native_parallel NPU requires rank checkpoints")
+        if config.ddp_comm_hook not in ("auto", "none"):
+            raise ValueError("native_parallel NPU does not support bf16_compress")
     for alias, guidance in {
         "checkpoint_dir": "use training.checkpoint_save_path",
         "checkpoint_interval": "use training.checkpoint_save_interval",
@@ -194,6 +211,11 @@ def build_stage_training_plan(config_data: dict) -> StageTrainingPlan:
         microbatches=config.gradient_accumulation_steps,
         pipeline_schedule=config.pipeline_schedule,
     )
+    if accelerator == "cuda" and topology.world_size > 4:
+        raise ValueError(
+            "native_parallel CLI is qualified for at most four GPUs; "
+            "use the explicit Python API for experimental eight-device 3D training"
+        )
     topology.global_batch_size(workload.batch_size)
     ddp_comm_hook = config.ddp_comm_hook
     if ddp_comm_hook == "auto":
@@ -252,4 +274,5 @@ def build_stage_training_plan(config_data: dict) -> StageTrainingPlan:
         ),
         optimizer_spec=optimizer,
         scheduler_spec=scheduler,
+        accelerator=accelerator,
     )

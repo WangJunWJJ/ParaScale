@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-# @Time : 2026/11/22 下午9:00
+# @Time : 2026/12/01 上午9:00
 # @Author : Wang Jun
 # @Email: wj_xd@foxmail.com
 
@@ -24,6 +24,7 @@ from parascale.parallel.checkpoint_catalog import (
     prune_stage_checkpoints,
 )
 from parascale.parallel.execution import DistributedTrainer
+from parascale.parallel.platform import stage_platform
 from parascale.workloads.causal_lm import build_causal_lm_stage_components
 from parascale.workloads.causal_lm_evaluation import build_causal_lm_evaluation_cursor
 
@@ -36,6 +37,7 @@ from .training.engine import TrainState
 from .training.stage_checkpoint import StageTrainingCheckpoint
 from .training.stage_evaluation import evaluate_stage
 from .training.stage_loop import StageUpdateLoop
+from .training.stage_rng import preserve_stage_rng
 
 
 def _validate_stage_launch(plan: Any) -> tuple[int, int]:
@@ -115,13 +117,20 @@ def _validate_save_targets(plan: Any, *, initial_step: int) -> None:
 
 def _initialize(plan: Any) -> torch.device:
     rank, local_rank = _validate_stage_launch(plan)
-    if not torch.cuda.is_available() or local_rank >= torch.cuda.device_count():
-        raise RuntimeError("native_parallel requires one visible CUDA device per rank")
-    device = torch.device("cuda", local_rank)
-    torch.cuda.set_device(device)
+    accelerator = plan.accelerator
+    adapter = stage_platform(accelerator)
+    adapter.validate(torch, plan.topology, plan.config.precision)
+    api = getattr(torch, accelerator)
+    if not api.is_available() or local_rank >= api.device_count():
+        raise RuntimeError(
+            f"native_parallel requires one visible {accelerator.upper()} device per rank"
+        )
+    device = torch.device(accelerator, local_rank)
+    api.set_device(device)
+    backend = adapter.backend
     if dist.is_initialized():
         if (
-            dist.get_backend() != "nccl"
+            dist.get_backend() != backend
             or dist.get_world_size() != plan.topology.world_size
             or dist.get_rank() != rank
         ):
@@ -129,10 +138,12 @@ def _initialize(plan: Any) -> torch.device:
                 "Initialized process group conflicts with native_parallel launch"
             )
     else:
+        # Torch 2.7 restricts device_id to CUDA; HCCL uses the current NPU.
+        device_options = {"device_id": device} if adapter.use_device_id else {}
         dist.init_process_group(
-            backend="nccl",
+            backend=backend,
             timeout=timedelta(seconds=plan.timeout_seconds),
-            device_id=device,
+            **device_options,
         )
     return device
 
@@ -257,7 +268,9 @@ def run_stage_train_from_config(
             if plan.scheduler_spec
             else None,
         )
-        progress.data_resume = DataResumeController(progress)
+        progress.data_resume = DataResumeController(
+            progress, rng_context=lambda: preserve_stage_rng(device)
+        )
         recovery = StageTrainingCheckpoint(
             progress,
             cursor,
@@ -304,11 +317,12 @@ def run_stage_train_from_config(
                 global_step=progress.state.global_step,
             )
         }
-    torch.cuda.reset_peak_memory_stats(device)
+    device_api = getattr(torch, device.type)
+    device_api.reset_peak_memory_stats(device)
     result = StageUpdateLoop(
         trainer, optimizer, progress, cursor, plan, device, save
     ).run()
-    peak = torch.tensor(torch.cuda.max_memory_allocated(device), device=device)
+    peak = torch.tensor(device_api.max_memory_allocated(device), device=device)
     dist.all_reduce(peak, op=dist.ReduceOp.MAX)
     if evaluation_cursor is not None:
         evaluation["final"] = evaluate_stage(

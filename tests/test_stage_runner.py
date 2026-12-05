@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-# @Time : 2026/11/22 下午9:00
+# @Time : 2026/12/01 上午9:00
 # @Author : Wang Jun
 # @Email: wj_xd@foxmail.com
 
@@ -28,6 +28,98 @@ def launch_env(monkeypatch, **changes):
             monkeypatch.delenv(name, raising=False)
         else:
             monkeypatch.setenv(name, value)
+
+
+@pytest.mark.parametrize("accelerator,backend", [("cuda", "nccl"), ("npu", "hccl")])
+@pytest.mark.parametrize("existing", [None, "match", "backend", "rank", "world"])
+def test_initialize_accelerator_contract(monkeypatch, accelerator, backend, existing):
+    import builtins
+    import sys
+
+    from parascale.runtime import stage_train_runner as runner
+
+    launch_env(monkeypatch)
+    calls = []
+    api = SimpleNamespace(
+        is_available=lambda: True,
+        device_count=lambda: 2,
+        set_device=lambda device: calls.append("device"),
+    )
+    fake = SimpleNamespace(
+        __version__="2.7.1" if accelerator == "npu" else "2.9.1",
+        device=lambda kind, index: SimpleNamespace(type=kind, index=index)
+    )
+    setattr(fake, accelerator, api)
+    monkeypatch.setattr(runner, "torch", fake)
+    monkeypatch.setitem(
+        sys.modules, "torch_npu", SimpleNamespace(__version__="2.7.1.post4")
+    )
+    original_import = builtins.__import__
+    imports = []
+
+    def track_import(name, *args, **kwargs):
+        if name == "torch_npu":
+            imports.append(name)
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", track_import)
+    init = Mock(side_effect=lambda **kwargs: calls.append("group"))
+    monkeypatch.setattr(
+        runner,
+        "dist",
+        SimpleNamespace(
+            is_initialized=lambda: existing is not None,
+            get_backend=lambda: "gloo" if existing == "backend" else backend,
+            get_rank=lambda: 1 if existing == "rank" else 0,
+            get_world_size=lambda: 4 if existing == "world" else 2,
+            init_process_group=init,
+        ),
+    )
+    plan = SimpleNamespace(
+        accelerator=accelerator,
+        topology=SimpleNamespace(world_size=2, dp_size=2, tp_size=1, pp_size=1),
+        config=SimpleNamespace(precision="fp32"),
+        timeout_seconds=180,
+    )
+    if existing in ("backend", "rank", "world"):
+        with pytest.raises(ValueError, match="conflicts"):
+            runner._initialize(plan)
+        init.assert_not_called()
+    else:
+        device = runner._initialize(plan)
+        assert device.type == accelerator
+        assert calls == (["device", "group"] if existing is None else ["device"])
+        if existing is None:
+            assert init.call_args.kwargs["backend"] == backend
+            assert ("device_id" in init.call_args.kwargs) == (accelerator == "cuda")
+    assert imports == (["torch_npu"] if accelerator == "npu" else [])
+
+
+@pytest.mark.parametrize("available,count", [(False, 2), (True, 0)])
+def test_npu_unavailable_rejects_before_process_group(monkeypatch, available, count):
+    import sys
+
+    from parascale.runtime import stage_train_runner as runner
+
+    launch_env(monkeypatch)
+    monkeypatch.setitem(
+        sys.modules, "torch_npu", SimpleNamespace(__version__="2.7.1.post4")
+    )
+    api = SimpleNamespace(
+        is_available=lambda: available, device_count=lambda: count, set_device=Mock()
+    )
+    monkeypatch.setattr(runner, "torch", SimpleNamespace(npu=api, __version__="2.7.1"))
+    init = Mock()
+    monkeypatch.setattr(runner, "dist", SimpleNamespace(init_process_group=init))
+    plan = SimpleNamespace(
+        accelerator="npu",
+        topology=SimpleNamespace(world_size=2, dp_size=2, tp_size=1, pp_size=1),
+        config=SimpleNamespace(precision="fp32"),
+    )
+    with pytest.raises(RuntimeError, match="visible NPU"):
+        runner._initialize(plan)
+    api.set_device.assert_not_called()
+    init.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -202,9 +294,19 @@ def test_runner_wires_real_cursor_optimizer_and_runtime_checkpoint(
     monkeypatch.setattr(
         runner, "prune_stage_checkpoints", lambda *args, **kwargs: {"removed": []}
     )
-    monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", lambda _: None)
-    monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda _: 0)
+    monkeypatch.setattr(
+        torch.cpu, "reset_peak_memory_stats", lambda _: None, raising=False
+    )
+    monkeypatch.setattr(torch.cpu, "max_memory_allocated", lambda _: 0, raising=False)
     captured = []
+    rng_contexts = []
+    preserve = runner.preserve_stage_rng
+
+    def preserve_current_device(device):
+        rng_contexts.append(device)
+        return preserve(device)
+
+    monkeypatch.setattr(runner, "preserve_stage_rng", preserve_current_device)
     expected_format = checkpoint_format
 
     class CpuExecutor:
@@ -228,6 +330,8 @@ def test_runner_wires_real_cursor_optimizer_and_runtime_checkpoint(
 
         def save_checkpoint(self, path, optimizer, *, step, runtime, checkpoint_format):
             assert checkpoint_format == expected_format
+            with runtime.engine.data_resume._rng_context():
+                pass
             snapshot = runtime.capture()
             runtime.validate(
                 snapshot, step=step, optimizer_state=optimizer.state_dict()
@@ -245,6 +349,7 @@ def test_runner_wires_real_cursor_optimizer_and_runtime_checkpoint(
     assert captured[0]["consumed_samples"] == 8
     assert result["checkpoint"]["step"] == 2
     assert result["checkpoint"]["format"] == expected_format
+    assert rng_contexts == [torch.device("cpu")]
     if evaluation:
         assert result["evaluation"]["initial"]["global_step"] == 0
         assert result["evaluation"]["final"]["global_step"] == 2

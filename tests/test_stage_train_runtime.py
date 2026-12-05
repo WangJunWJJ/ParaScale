@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-# @Time : 2026/11/22 下午9:00
+# @Time : 2026/12/01 上午9:00
 # @Author : Wang Jun
 # @Email: wj_xd@foxmail.com
 
@@ -57,6 +57,38 @@ def setup_loop(tmp_path, *, steps=3, history=2, nan_gradient=False):
         lambda step: saved.append(step),
     )
     return loop, saved
+
+
+def test_npu_loop_sync_and_timing_dtype(monkeypatch):
+    from parascale.runtime.training import stage_loop
+
+    api = SimpleNamespace(synchronize=Mock())
+    monkeypatch.setattr(torch, "npu", api, raising=False)
+    tensor = Mock(return_value=torch.tensor([1.0]))
+    monkeypatch.setattr(
+        stage_loop,
+        "torch",
+        SimpleNamespace(
+            npu=api, tensor=tensor, float32=torch.float32, float64=torch.float64
+        ),
+    )
+    monkeypatch.setattr(
+        stage_loop,
+        "dist",
+        SimpleNamespace(
+            is_available=lambda: True,
+            is_initialized=lambda: True,
+            all_reduce=Mock(),
+            ReduceOp=SimpleNamespace(MAX="max"),
+        ),
+    )
+    loop = stage_loop.StageUpdateLoop(
+        None, None, None, None, None, SimpleNamespace(type="npu"), None
+    )
+    loop._sync()
+    api.synchronize.assert_called_once_with(loop.device)
+    assert loop._max_times([1.0]) == [1.0]
+    assert tensor.call_args.kwargs["dtype"] == torch.float32
 
 
 def test_success_counts_dp_only_and_saves_final_once(tmp_path):

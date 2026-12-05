@@ -11,7 +11,8 @@ import copy
 import json
 import warnings
 from collections import deque
-from contextlib import nullcontext
+from collections.abc import Callable
+from contextlib import AbstractContextManager, nullcontext
 from typing import Any, Dict, Iterator, Optional, Tuple
 
 from .random_state import preserve_rng_state
@@ -20,8 +21,14 @@ from .random_state import preserve_rng_state
 class DataResumeController:
     """Track consumed batches and restore a dataloader cursor after checkpoint load."""
 
-    def __init__(self, engine: Any) -> None:
+    def __init__(
+        self,
+        engine: Any,
+        *,
+        rng_context: Callable[[], AbstractContextManager[Any]] | None = None,
+    ) -> None:
         self.engine = engine
+        self._rng_context = preserve_rng_state if rng_context is None else rng_context
         self.active_dataloader: Any = None
         self._resume_applied = False
         self._tracking = False
@@ -37,7 +44,7 @@ class DataResumeController:
             getattr(self.engine.state, "data_state", {})
         )
         # DataLoader iterator creation consumes a base seed even with zero workers.
-        with preserve_rng_state() if continuing or restoring else nullcontext():
+        with self._rng_context() if continuing or restoring else nullcontext():
             return self._prepare_iterator(dataloader)
 
     def _prepare_iterator(self, dataloader: Any) -> Iterator[Any]:

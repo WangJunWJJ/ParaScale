@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-# @Time : 2026/11/22 下午9:00
+# @Time : 2026/12/01 上午9:00
 # @Author : Wang Jun
 # @Email: wj_xd@foxmail.com
 
@@ -14,6 +14,7 @@ from typing import Any
 
 from parascale.core.files import file_sha256 as _digest
 from parascale.parallel.checkpoint_context import canonical_checkpoint_context
+from parascale.parallel.platform import stage_platform
 from parascale.workloads.causal_lm_assets import model_asset_hashes as _model_assets
 
 
@@ -44,6 +45,7 @@ def _implementation_hashes() -> dict[str, str]:
             "runtime/training/random_state.py",
             "runtime/training/stage_checkpoint.py",
             "runtime/training/stage_evaluation.py",
+            "runtime/training/stage_rng.py",
         )
     )
     for relative in ("runtime/stage_train_runner.py", "runtime/training/stage_loop.py"):
@@ -93,4 +95,7 @@ def build_stage_checkpoint_context(
             "implementation_sha256": _implementation_hashes(),
         },
     }
+    context["execution"].update(
+        stage_platform(getattr(plan, "accelerator", "cuda")).runtime_identity()
+    )
     return json.loads(canonical_checkpoint_context(context))

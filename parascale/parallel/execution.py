@@ -3,10 +3,12 @@
 # @Author : Wang Jun
 # @Email: wj_xd@foxmail.com
 
-"""Explicit CUDA stage execution using PyTorch's distributed primitives.
+"""Explicit CUDA/NPU stage execution using PyTorch's distributed primitives.
 
 This does not enable TP/PP for the ordinary workload CLI. The caller supplies
 one local stage, its input example, a TP plan and an initialized process group.
+NPU execution admits selected FP32 layouts on torch 2.7.1 with
+torch_npu 2.7.1.post4 and HCCL; NPU checkpoints use the rank format.
 """
 
 from __future__ import annotations
@@ -21,6 +23,12 @@ from typing import Any
 
 from .distributed import DistributedParallelConfig
 from .loss import SummedLoss
+from .platform import (
+    collective_metric_dtype,
+    parallelize_stage_module,
+    stage_rng_context,
+    validate_stage_platform,
+)
 from .precision import autocast_context, validate_precision
 
 
@@ -51,14 +59,11 @@ def _validate_constructor(
     import torch
     import torch.distributed as dist
 
-    if torch.__version__.split("+")[0] != "2.9.1":
-        raise RuntimeError(
-            "DistributedTrainer requires the tested torch==2.9.1 runtime; install parascale[parallel]"
-        )
+    validate_stage_platform(
+        torch, example.device, dist.get_backend(), config, precision
+    )
     config.validate_world_size(dist.get_world_size())
     _validate_example_input(example, config.coordinates(dist.get_rank())[1], precision)
-    if dist.get_backend() != "nccl" or example.device.type != "cuda":
-        raise ValueError("DistributedTrainer currently requires CUDA/NCCL")
     validate_precision(precision, example.device)
     if int(os.environ.get("LOCAL_WORLD_SIZE", config.world_size)) != config.world_size:
         raise ValueError("Only single-node execution has been validated")
@@ -117,7 +122,10 @@ class ParallelStepResult:
 
 
 class DistributedTrainer:
-    """Fixed-shape stage training with FP32 parameters on one to four CUDA devices.
+    """Fixed-shape stage training with FP32 parameters on admitted CUDA/NPU layouts.
+
+    CUDA uses NCCL with torch 2.9.1. NPU uses HCCL with torch 2.7.1 and
+    torch_npu 2.7.1.post4, supports FP32 training/evaluation and rank checkpoints.
 
     loss_fn is a scalar mean over equal-sized samples/tokens. Alternatively,
     summed_loss explicitly supplies a scalar sum and valid-unit count, including
@@ -144,7 +152,7 @@ class DistributedTrainer:
         from torch.distributed.device_mesh import init_device_mesh
 
         if not dist.is_initialized():
-            raise RuntimeError("Initialize a CUDA/NCCL process group first")
+            raise RuntimeError("Initialize a CUDA/NCCL or NPU/HCCL process group first")
         error, signature = None, None
         hook = None
         try:
@@ -252,7 +260,7 @@ class DistributedTrainer:
             if size > 1
         ] or [("dp", 1)]
         self.mesh = init_device_mesh(
-            "cuda",
+            self.device.type,
             tuple(size for _, size in dimensions),
             mesh_dim_names=tuple(name for name, _ in dimensions),
         )
@@ -273,9 +281,7 @@ class DistributedTrainer:
                     for tensor in list(module.parameters()) + list(module.buffers()):
                         dist.broadcast(tensor, src=source, group=group)
         if config.tp_size > 1:
-            from torch.distributed.tensor.parallel import parallelize_module
-
-            parallelize_module(module, self.mesh["tp"], tensor_plan)
+            parallelize_stage_module(module, self.mesh["tp"], tensor_plan)
         self.execution_module = module
         ddp_group = None
         if config.dp_size > 1:
@@ -416,8 +422,8 @@ class DistributedTrainer:
         All ranks must call this with identical shapes within their TP/PP group.
         Last-stage targets must match the loss output contract. No optimizer or
         data-loader work is hidden inside this operation.
-        Outputs are opt-in: ordinary training does not retain/concatenate logits
-        in either path; pipeline loss/backward caches remain schedule-owned.
+        Outputs are opt-in: ordinary training does not return/concatenate logits;
+        native pipeline communication and backward caches remain schedule-owned.
         """
         with autocast_context("fp32", self.device):
             self._prepare_step(inputs, targets)
@@ -475,11 +481,15 @@ class DistributedTrainer:
             else:
                 step(return_outputs=return_outputs)
         value = torch.zeros(
-            (), device=self.device, dtype=torch.float32 if backward else torch.float64
+            (),
+            device=self.device,
+            dtype=torch.float32
+            if backward
+            else collective_metric_dtype(self.device),
         )
         if losses:
             stacked = torch.stack([loss.detach() for loss in losses])
-            value.copy_(stacked.sum() if backward else stacked.double().sum())
+            value.copy_(stacked.to(value.dtype).sum())
         if self.config.pp_size > 1:
             source = (
                 self.dp_rank * self.config.pp_size + self.config.pp_size - 1
@@ -523,10 +533,9 @@ class DistributedTrainer:
             if isinstance(wrapper, DistributedDataParallel)
             else None
         )
-        devices = [self.device.index] if self.device.type == "cuda" else []
         try:
             with (
-                torch.random.fork_rng(devices=devices),
+                stage_rng_context(self.device),
                 torch.no_grad(),
                 autocast_context("fp32", self.device),
             ):

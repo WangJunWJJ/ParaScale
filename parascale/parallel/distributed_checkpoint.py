@@ -27,6 +27,13 @@ from .checkpoint_manifest import (
 from .checkpoint_manifest import (
     unique_json_object as _unique_json_object,
 )
+from .platform import (
+    capture_dtensor_rng,
+    checkpoint_rng_key,
+    require_stage_operation,
+    restore_dtensor_rng,
+    validate_dtensor_rng,
+)
 
 
 @contextmanager
@@ -208,11 +215,18 @@ def _validate_payload(payload: Any, metadata: dict, device: Any) -> None:
         "optimizer",
         "optimizer_identity",
         "cpu_rng",
-        "cuda_rng",
+        checkpoint_rng_key(device),
         "step",
     }
     if metadata.get("runtime") is not None:
         keys.add("runtime")
+    if device.type == "npu":
+        # NPU rank snapshots must distinguish absence from legacy unrecorded RNG.
+        keys.add("dtensor_rng")
+    elif isinstance(payload, dict) and "dtensor_rng" in payload:
+        keys.add("dtensor_rng")
+        if payload["dtensor_rng"] is None:
+            raise ValueError("DTensor RNG snapshot must not be null")
     if not isinstance(payload, dict) or set(payload) != keys:
         raise ValueError("Checkpoint payload schema mismatch")
     if type(payload["step"]) is not int or payload["step"] != metadata["step"]:
@@ -230,10 +244,11 @@ def _validate_payload(payload: Any, metadata: dict, device: Any) -> None:
     _validate_optimizer_binding(state, payload["optimizer_identity"])
     # Validate RNG states on private generators without changing global RNG.
     torch.Generator(device="cpu").set_state(payload["cpu_rng"])
-    if device.type == "cuda":
-        torch.Generator(device=device).set_state(payload["cuda_rng"])
+    if device.type in ("cuda", "npu"):
+        torch.Generator(device=device).set_state(payload[checkpoint_rng_key(device)])
     elif payload["cuda_rng"] is not None:
         raise ValueError("CPU checkpoint must not contain CUDA RNG state")
+    validate_dtensor_rng(payload.get("dtensor_rng"), device)
 
 
 def save_checkpoint(
@@ -261,10 +276,12 @@ def save_checkpoint(
     import torch.distributed as dist
 
     with _phase("save preflight"):
+        device = torch.device(trainer.device)
         _validate_execution(trainer)
         if checkpoint_format not in ("rank", "dcp"):
             raise ValueError("checkpoint_format must be rank or dcp")
         if checkpoint_format == "dcp":
+            require_stage_operation(device, "DCP checkpoint")
             from .checkpoint_dcp import validate_destination
 
             if trainer.config.dp_size < 2 or trainer.config.tp_size != 1:
@@ -276,7 +293,6 @@ def save_checkpoint(
         manifest = directory / "manifest.json"
         if manifest.exists():
             raise FileExistsError(f"Checkpoint already committed: {directory}")
-        device = torch.device(trainer.device)
         path = directory / f"rank-{trainer.rank:05d}.pt"
         context = canonical_checkpoint_context(
             getattr(trainer, "checkpoint_context", None)
@@ -308,13 +324,18 @@ def save_checkpoint(
             "optimizer": optimizer_state,
             "optimizer_identity": optimizer_identity,
             "cpu_rng": torch.get_rng_state(),
-            "cuda_rng": torch.cuda.get_rng_state(device)
-            if device.type == "cuda"
+            checkpoint_rng_key(device): getattr(torch, device.type).get_rng_state(
+                device
+            )
+            if device.type in ("cuda", "npu")
             else None,
             "step": step,
         }
         if runtime is not None:
             payload["runtime"] = runtime_state
+        dtensor_rng = capture_dtensor_rng(device)
+        if device.type == "npu" or dtensor_rng is not None:
+            payload["dtensor_rng"] = dtensor_rng
     if checkpoint_format == "dcp":
         from .checkpoint_dcp import save_state
 
@@ -384,8 +405,8 @@ def load_checkpoint(
     import torch
 
     with _phase("load preflight"):
-        _validate_execution(trainer)
         device = torch.device(trainer.device)
+        _validate_execution(trainer)
         original_directory = Path(directory)
         directory = original_directory.resolve()
         metadata = json.loads(
@@ -395,6 +416,7 @@ def load_checkpoint(
         runtime_identity = _runtime_identity(runtime, optimizer)
         _validate_manifest(metadata, trainer, runtime_identity)
         if metadata["schema_version"] == 6:
+            require_stage_operation(device, "DCP checkpoint")
             directory = _validate_dcp_paths(original_directory, metadata)
     _agree_identity(
         dict(
@@ -415,6 +437,11 @@ def load_checkpoint(
                 raise ValueError("Checkpoint rank file missing or checksum mismatch")
             payload = torch.load(path, weights_only=False)
         _validate_payload(payload, metadata, device)
+        if (
+            payload.get("dtensor_rng") is not None
+            and getattr(trainer, "mesh", None) is None
+        ):
+            raise ValueError("Restoring DTensor RNG requires the trainer device mesh")
         if payload["optimizer_identity"] != _optimizer_identity(
             trainer.module, optimizer
         ):
@@ -453,6 +480,11 @@ def load_checkpoint(
             runtime.restore(payload["runtime"])
     with _phase("RNG application"):
         torch.set_rng_state(payload["cpu_rng"])
-        if device.type == "cuda":
-            torch.cuda.set_rng_state(payload["cuda_rng"], device)
+        if device.type in ("cuda", "npu"):
+            getattr(torch, device.type).set_rng_state(
+                payload[checkpoint_rng_key(device)], device
+            )
+        restore_dtensor_rng(
+            payload.get("dtensor_rng"), device, mesh=getattr(trainer, "mesh", None)
+        )
     return payload["step"]

@@ -72,6 +72,8 @@ def parse_args(argv=None):
         )
     except ValueError as error:
         parser.error(str(error))
+    if args.dp * args.tp * args.pp > 4:
+        parser.error("This Llama performance benchmark is qualified for at most four GPUs")
     if (
         args.microbatches < args.pp
         or args.global_batch <= 0

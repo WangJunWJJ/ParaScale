@@ -8,6 +8,7 @@
 import copy
 import math
 import random
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -78,6 +79,38 @@ def test_evaluation_weights_tokens_and_restores_cursor_and_rng(tmp_path):
     torch.testing.assert_close(calls[0], calls[2], rtol=0, atol=0)
 
 
+def test_npu_evaluation_sync_and_explicit_float32_timing(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    from parascale.runtime.training import stage_evaluation
+
+    trainer, cursor, _ = setup(tmp_path)
+    trainer.device = SimpleNamespace(type="npu")
+    sync = Mock()
+    tensor = Mock(
+        side_effect=lambda value, **kwargs: torch.tensor(value, dtype=kwargs["dtype"])
+    )
+    fake = SimpleNamespace(
+        npu=SimpleNamespace(synchronize=sync),
+        float32=torch.float32,
+        float64=torch.float64,
+        tensor=tensor,
+        cat=lambda chunks: SimpleNamespace(to=lambda device: torch.cat(chunks)),
+    )
+    monkeypatch.setattr(stage_evaluation, "torch", fake)
+    monkeypatch.setattr(stage_evaluation, "synchronize", sync)
+    # This test isolates timing; real device RNG preservation is tested separately.
+    monkeypatch.setattr(
+        stage_evaluation, "preserve_stage_rng", lambda device: nullcontext()
+    )
+    result = stage_evaluation.evaluate_stage(
+        trainer, cursor, max_batches=1, global_step=0
+    )
+    assert result["seconds"] > 0
+    assert sync.call_count == 2
+    assert tensor.call_args.kwargs["dtype"] == torch.float32
+
+
 def test_evaluation_exception_restores_cursor_and_rng(tmp_path):
     from parascale.runtime.training.stage_evaluation import evaluate_stage
 
@@ -89,6 +122,18 @@ def test_evaluation_exception_restores_cursor_and_rng(tmp_path):
     assert cursor.state_dict() == state
     assert random.getstate() == python_rng
     torch.testing.assert_close(torch.get_rng_state(), torch_rng, rtol=0, atol=0)
+
+
+def test_evaluation_does_not_probe_unrelated_accelerators(tmp_path, monkeypatch):
+    from parascale.runtime.training.stage_evaluation import evaluate_stage
+
+    trainer, cursor, _ = setup(tmp_path)
+
+    def forbidden():
+        raise AssertionError("evaluation probed an unrelated accelerator")
+
+    monkeypatch.setattr(torch.cuda, "is_available", forbidden)
+    evaluate_stage(trainer, cursor, max_batches=1, global_step=0)
 
 
 @pytest.mark.parametrize("value", [float("nan"), float("inf"), 1000.0])
